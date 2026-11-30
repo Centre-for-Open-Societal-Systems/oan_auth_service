@@ -89,6 +89,7 @@ All require a bearer token for a user holding `System Manager` or `Administrator
 | `GET`    | `/api/v1/admin/users/{id}/user-permissions`        | List the user's record restrictions                                                        |
 | `POST`   | `/api/v1/admin/users/{id}/user-permissions`        | Restrict the user to one record of a service doctype                                       |
 | `DELETE` | `/api/v1/admin/users/{id}/user-permissions/{name}` | Remove a record restriction                                                                |
+| `PUT`    | `/api/v1/admin/credentials`                        | Set the Keycloak admin client id and secret on the matching login option                   |
 | `GET`    | `/api/v1/admin/permissions/catalogue`              | Roles, doctypes and rights that `PUT /permissions` accepts                                 |
 
 `DELETE` on a user is permanent and does not touch records consuming apps linked to it; prefer disabling with `PATCH`. The `Administrator` account and the caller's own account cannot be disabled, deleted or have roles changed. Only the `Administrator` user may grant the `Administrator` role. Roles of IAM-delegated accounts are refused, since IAM overwrites them at login.

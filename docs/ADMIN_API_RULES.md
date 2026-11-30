@@ -14,6 +14,8 @@ Only roles, doctypes and users of the calling service are visible.
 
 - A role or doctype is in scope when its name is a configured prefix, or starts with the prefix and a space: prefix `A2C` matches `A2C Lead` and `A2C`, not `A2Cfoo`. The auth service adds the space, so a dependent app declares the bare prefix. This follows the `<Service> <Entity>` naming rule in `DEVELOPMENT_BEST_PRACTICES.md` §1.1. A user is in scope when they hold at least one such role.
 - A dependent app declares its prefix with the `oan_service_prefix` hook in `hooks.py`, for example `oan_service_prefix = "A2C"`. The `service_prefix` site config key (a string or a list) takes precedence. With neither, scoped endpoints answer 400.
+- Doctypes are also in scope when their module is listed under `Allowed Modules` in `OAN Admin Settings` (a single doctype, System Manager only). Roles stay prefix-scoped. Modules of `frappe` and of this app cannot be listed, and this app's own module (`OAN Auth`) is never in scope.
+- `PUT /credentials {realm, client_id, client_secret}` sets `admin_client_id` and `admin_client_secret` on the login options (`OAN IAM Service`) whose realm and Application match, and writes nothing else. It needs a role with write permission on `OAN IAM Service`, which only System Manager has until a deployer grants it; the admin API cannot grant it. 404 when no login option matches. The secret is never returned.
 - An out-of-scope user answers 404. Granting a role outside the prefix answers 400; removing one answers 403. The admin API therefore cannot grant `System Manager` or `Administrator`.
 - A new user needs at least one in-scope role, or they would be invisible right after creation.
 
