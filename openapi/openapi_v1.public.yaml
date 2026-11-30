@@ -10,10 +10,8 @@ info:
   contact:
     name: COSS - Centre for Open Societal Systems
 servers:
-- url: http://localhost:9080
-  description: Local APISIX gateway
-- url: https://auth.openagrinet.org
-  description: Production Auth Gateway
+- url: https://api.openagrinet.gov.et
+  description: APISIX API Gateway (Production)
 tags:
 - name: Authentication & Session
   description: User login, registration, and token lifecycle
@@ -1777,6 +1775,55 @@ paths:
                 $ref: '#/components/schemas/StandardErrorResponse'
       security:
       - BearerAuth: []
+  /v1/admin/credentials:
+    put:
+      tags:
+      - Admin
+      summary: 'Admin: set the Keycloak admin client of the login option'
+      description: Sets `admin_client_id` and `admin_client_secret` on the login options (`OAN IAM Service`)
+        whose realm and Application match, so role changes are mirrored into that Keycloak client. Only
+        those two fields are written. The secret is stored encrypted and never returned. Answers 404 when
+        no login option matches.
+      operationId: put_api_v1_admin_credentials
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '400':
+          description: Validation or Client Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '401':
+          description: Unauthorized / Authentication Required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '403':
+          description: Caller lacks System Manager / Administrator, or the target account is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminCredentialsSchema'
   /v1/notifications:
     get:
       tags:
@@ -3471,3 +3518,23 @@ components:
       - status
       - message
       description: Message-only confirmation response
+    AdminCredentialsSchema:
+      additionalProperties: false
+      properties:
+        realm:
+          description: Keycloak realm of the login option
+          minLength: 1
+          type: string
+        client_id:
+          description: The service's Keycloak client; also its admin client
+          minLength: 1
+          type: string
+        client_secret:
+          description: Secret of that client; stored encrypted, never returned
+          minLength: 1
+          type: string
+      required:
+      - realm
+      - client_id
+      - client_secret
+      type: object
