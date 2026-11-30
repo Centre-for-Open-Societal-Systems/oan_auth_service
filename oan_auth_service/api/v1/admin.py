@@ -16,6 +16,7 @@ from frappe.permissions import (
 )
 from frappe.permissions import rights as RIGHTS
 from frappe.query_builder.functions import Count
+from frappe.utils.password import set_encrypted_password
 from pydantic import BaseModel, Field, field_validator
 
 from oan_auth_service.api import keycloak_roles, permission_rules, tokens
@@ -1209,9 +1210,8 @@ def set_credentials(realm: str, client_id: str, client_secret: str):
 			frappe.DoesNotExistError,
 		)
 	for key in keys:
-		doc = frappe.get_doc("OAN IAM Service", key)
-		doc.admin_client_id = client_id
-		doc.admin_client_secret = client_secret
-		doc.save(ignore_permissions=True)
+		frappe.db.set_value("OAN IAM Service", key, "admin_client_id", client_id)
+		set_encrypted_password("OAN IAM Service", key, client_secret, "admin_client_secret")
+	settings.clear_iam_services_cache()
 	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
 	return success_response(data={"login_options": keys}, message=_("Credentials updated"))
