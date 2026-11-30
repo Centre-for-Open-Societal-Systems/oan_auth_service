@@ -224,6 +224,7 @@ AUTH_TIER_OVERRIDES = {
 	("PUT", "/v1/admin/permissions"): "auth-admin",
 	("DELETE", "/v1/admin/permissions"): "auth-admin",
 	("POST", "/v1/admin/permissions/reset"): "auth-admin",
+	("PUT", "/v1/admin/credentials"): "auth-admin",
 	("GET", "/v1/notifications"): "auth-session",
 	("PATCH", "/v1/notifications"): "auth-session",
 	("DELETE", "/v1/notifications"): "auth-session",

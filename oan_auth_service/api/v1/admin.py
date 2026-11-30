@@ -16,6 +16,7 @@ from frappe.permissions import (
 )
 from frappe.permissions import rights as RIGHTS
 from frappe.query_builder.functions import Count
+from frappe.utils.password import set_encrypted_password
 from pydantic import BaseModel, Field, field_validator
 
 from oan_auth_service.api import keycloak_roles, permission_rules, tokens
@@ -146,6 +147,18 @@ class PermissionResetSchema(BaseModel):
 	doctype: str = Field(..., min_length=1)
 
 
+class AdminCredentialsSchema(BaseModel):
+	model_config = {"extra": "forbid"}
+
+	realm: str = Field(..., min_length=1, description="Keycloak realm of the login option")
+	client_id: str = Field(
+		..., min_length=1, description="The service's Keycloak client; also its admin client"
+	)
+	client_secret: str = Field(
+		..., min_length=1, description="Secret of that client; stored encrypted, never returned"
+	)
+
+
 class RoleNameSchema(BaseModel):
 	role: str = Field(..., min_length=1, max_length=140, title=N_("Role"), description="Role name")
 
@@ -225,11 +238,12 @@ _OWN_MODULE = "OAN Auth"
 
 
 def _doctype_in_scope(doctype: str, module: str | None = None) -> bool:
-	if not _in_scope(doctype):
-		return False
+	"""In scope by name (prefix) or by module (`OAN Admin Settings`); never this app's own module."""
 	if module is None:
 		module = frappe.db.get_value("DocType", doctype, "module")
-	return module != _OWN_MODULE
+	if module == _OWN_MODULE:
+		return False
+	return _in_scope(doctype) or module in settings.service_modules()
 
 
 def _name_filters(prefixes: tuple[str, ...]) -> list[list[str]]:
@@ -800,10 +814,11 @@ def _service_roles() -> set[str]:
 
 def _service_doctypes() -> list[str]:
 	prefix = _service_prefix()
+	modules = settings.service_modules()
 	doctypes = frappe.get_all(
 		"DocType",
 		filters={"istable": 0},
-		or_filters=_name_filters(prefix),
+		or_filters=[*_name_filters(prefix), *([["module", "in", list(modules)]] if modules else [])],
 		fields=["name", "module"],
 		order_by="name asc",
 	)
@@ -1166,3 +1181,37 @@ def permission_catalogue():
 			"rights": list(RIGHTS),
 		}
 	)
+
+
+# ---------------------------------------------------------------------------
+# Keycloak admin credentials (set by the central RBAC when it onboards the service)
+# ---------------------------------------------------------------------------
+
+
+@route(
+	"/credentials",
+	methods=("PUT",),
+	summary="Admin: set the Keycloak admin client of the login option",
+	description="Sets `admin_client_id` and `admin_client_secret` on the login options (`OAN IAM Service`) whose realm and Application match, so role changes are mirrored into that Keycloak client. Only those two fields are written. The secret is stored encrypted and never returned. Answers 404 when no login option matches.",
+)
+@validate_request(AdminCredentialsSchema)
+@handle_api_errors
+@require_rule("OAN IAM Service", "write")
+def set_credentials(realm: str, client_id: str, client_secret: str):
+	suffix = f"/realms/{realm}"
+	keys = [
+		s.key
+		for s in frappe.get_all("OAN IAM Service", fields=["key", "issuer", "application"])
+		if s.application == client_id and (s.issuer or "").rstrip("/").endswith(suffix)
+	]
+	if not keys:
+		frappe.throw(
+			_("No login option for realm {0} with application {1}.").format(realm, client_id),
+			frappe.DoesNotExistError,
+		)
+	for key in keys:
+		frappe.db.set_value("OAN IAM Service", key, "admin_client_id", client_id)
+		set_encrypted_password("OAN IAM Service", key, client_secret, "admin_client_secret")
+	settings.clear_iam_services_cache()
+	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+	return success_response(data={"login_options": keys}, message=_("Credentials updated"))
