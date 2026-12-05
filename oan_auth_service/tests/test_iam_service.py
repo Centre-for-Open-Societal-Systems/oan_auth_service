@@ -139,8 +139,12 @@ class TestIAMServiceDocType(unittest.TestCase):
 
 	def test_only_system_manager_can_write(self):
 		make_iam_service(KEY, **valid())
+		# System Manager owns the doctype; OAN Administrator is added as a Custom DocPerm by ensure_central_admin_role.
 		self.assertEqual(frappe.get_meta(IAM_SERVICE_DOCTYPE).permissions[0].role, "System Manager")
-		self.assertEqual(len(frappe.get_meta(IAM_SERVICE_DOCTYPE).permissions), 1)
+		self.assertEqual(
+			{p.role for p in frappe.get_meta(IAM_SERVICE_DOCTYPE).permissions},
+			{"System Manager", "OAN Administrator"},
+		)
 		user = make_user("oan_iam_svc_plain@example.com", "PlainPass123!", roles=[ROLE])
 		self.addCleanup(cleanup_user, user)
 		frappe.set_user(user)
