@@ -72,7 +72,7 @@ class TestSyncProfile(unittest.TestCase):
 		claims = _principal(da_id=da_id, preferred_username=username)
 		self.assertTrue(iam_users.sync_profile(self.user, claims))
 		row = frappe.db.get_value("User", self.user, ["da_registry_id", "username"], as_dict=True)
-		self.assertEqual((row.da_registry_id, row.username), (da_id, username))
+		self.assertEqual((row.da_registry_id, row.username), (da_id, username.upper()))
 
 		# Read back on the next sign-in: unchanged claims change nothing.
 		self.assertFalse(iam_users.sync_profile(self.user, claims))
@@ -89,7 +89,7 @@ class TestSyncProfile(unittest.TestCase):
 			)
 			other = frappe.db.get_value("User", other_user, ["da_registry_id", "username"], as_dict=True)
 			self.assertNotEqual(other.da_registry_id, da_id)
-			self.assertNotEqual(other.username, username)
+			self.assertNotEqual(other.username, username.upper())
 		finally:
 			frappe.delete_doc("User", other_user, force=True, ignore_permissions=True)
 			frappe.db.commit()  # nosemgrep: frappe-manual-commit
@@ -103,13 +103,13 @@ class TestSyncProfile(unittest.TestCase):
 		users = []
 		try:
 			users.append(iam_users.resolve_user(first, SERVICE))
-			self.assertEqual(frappe.db.get_value("User", users[0], "username"), username)
+			self.assertEqual(frappe.db.get_value("User", users[0], "username"), username.upper())
 			# Creation never writes the login email; sync_profile owns it.
 			self.assertIsNone(frappe.db.get_value("User", users[0], "oan_login_email"))
 
 			users.append(iam_users.resolve_user(second, SERVICE))
 			self.assertTrue(frappe.db.exists("User", users[1]))
-			self.assertNotEqual(frappe.db.get_value("User", users[1], "username"), username)
+			self.assertNotEqual(frappe.db.get_value("User", users[1], "username"), username.upper())
 		finally:
 			for u in users:
 				frappe.delete_doc("User", u, force=True, ignore_permissions=True)

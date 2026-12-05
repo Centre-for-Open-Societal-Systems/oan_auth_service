@@ -102,7 +102,7 @@ def _create_user(user: str, principal: dict) -> None:
 			# Frappe's validate_username clears a username another account already holds.
 			# The login email and DA-ID are unique too; sync_profile sets them right after
 			# the first sign-in, skipping a value another account holds.
-			"username": _claim(principal, "preferred_username"),
+			"username": _username(principal),
 			"da_registry_id": _claim(principal, "da_id"),
 			"enabled": 1,
 		}
@@ -188,8 +188,10 @@ def sync_profile(user: str, principal: dict) -> bool:
 
 	# Unique columns: a value another account already holds is skipped rather than
 	# failing the sign-in, as for the login email.
-	for field, claim in ((DA_REGISTRY_ID_FIELD, "da_id"), ("username", "preferred_username")):
-		value = _claim(principal, claim)
+	for field, value in (
+		(DA_REGISTRY_ID_FIELD, _claim(principal, "da_id")),
+		("username", _username(principal)),
+	):
 		if value and not frappe.db.exists("User", {field: value, "name": ("!=", user)}):
 			wanted[field] = value
 
@@ -207,6 +209,12 @@ def _claim(principal: dict, key: str) -> str | None:
 	"""A string claim, stripped, or None when it is missing or blank."""
 	value = str(principal.get(key) or "").strip()
 	return value or None
+
+
+def _username(principal: dict) -> str | None:
+	"""The `preferred_username` claim in uppercase: the local `User.username`."""
+	value = _claim(principal, "preferred_username")
+	return value.upper() if value else None
 
 
 def _best_effort(what: str, sync, user: str, claim) -> bool:
