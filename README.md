@@ -192,7 +192,7 @@ Each IAM row needs `application` or at least one default role. Rows are cached (
 
 ### Endpoints
 
-- `GET /api/v1/auth/iam/providers` (guest): enabled rows in `sort_order`, `key`, `label` and `icon_url` only. No IAM call. Key `local` means "show the password form" (`POST /api/v1/auth/login`).
+- `GET /api/v1/auth/iam/providers` (guest): enabled rows in `sort_order`, with `key`, `label`, `icon_url` and `application` (the Keycloak client the row reads roles under, empty for `local`). No secrets, no IAM call. Key `local` means "show the password form" (`POST /api/v1/auth/login`).
 - `POST /api/v1/auth/iam/login {key, return_url}` (guest): checks `return_url`'s origin against the row's `return_origins` (IAM does not check it, so this is the open-redirect guard), calls IAM's `start_authentication_transaction`, and returns `{redirect_url, iam, cookie_prefix}`. Unknown, disabled or `local` key, or a bad `return_url`: `400`, no IAM call. IAM answered unusably: `502`. IAM down: `503`.
 - `POST /api/v1/auth/refresh` and `POST /api/v1/auth/logout` serve IAM sessions too. Send exactly one of `refresh_token` (this app's session, unchanged) or `access_token` (an IAM token, expired is fine, in the body because the middleware would refuse an expired Bearer). The token's `iss` picks the row, as in validation; the client sends no key. This app's own issuer: `400`. Unknown issuer: `401`, no IAM call. Forward the row's `<prefix>X-Access-Token`, `X-ID-Token` and `X-Session-Id` cookies and relay every `Set-Cookie` of the response:
   - refresh calls IAM's `get_user_profile`, which refreshes from its session cookie, and returns `{refreshed}`; `401` when the session is over (log the user out), `503` when IAM is down (keep the session);

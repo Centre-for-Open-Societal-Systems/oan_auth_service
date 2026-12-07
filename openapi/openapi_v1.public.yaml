@@ -469,7 +469,9 @@ paths:
       description: 'Enabled login options in display order: one button per entry. Key `local` means this
         app''s own username and password form, which posts to `/api/v1/auth/login`; any other key starts
         through `/api/v1/auth/iam/login`. Returns `default_provider` if only one IAM login option is enabled.
-        Display fields only. Reads the database, never an IAM, so an IAM outage does not hide its button.'
+        Each entry carries `application`, the Keycloak client the option reads roles under (empty for
+        `local`), so a caller can find the client of a realm by its option key. No secrets. Reads the
+        database, never an IAM, so an IAM outage does not hide its button.'
       operationId: get_api_v1_auth_iam_providers
       responses:
         '200':
