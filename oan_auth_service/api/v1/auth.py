@@ -1367,13 +1367,16 @@ def _enabled_iam_service(key: str | None = None):
 	methods=("GET",),
 	auth="public",
 	summary="List login options",
-	description="Enabled login options in display order: one button per entry. Key `local` means this app's own username and password form, which posts to `/api/v1/auth/login`; any other key starts through `/api/v1/auth/iam/login`. Returns `default_provider` if only one IAM login option is enabled. Display fields only. Reads the database, never an IAM, so an IAM outage does not hide its button.",
+	description="Enabled login options in display order: one button per entry. Key `local` means this app's own username and password form, which posts to `/api/v1/auth/login`; any other key starts through `/api/v1/auth/iam/login`. Returns `default_provider` if only one IAM login option is enabled. Each entry carries `application`, the Keycloak client the option reads roles under (empty for `local`), so a caller can find the client of a realm by its option key. No secrets. Reads the database, never an IAM, so an IAM outage does not hide its button.",
 )
 @handle_api_errors
 def get_iam_providers():
-	"""Return `key`, `label` and `icon_url` of every enabled `OAN IAM Service` row, plus `default_provider` if only one is enabled."""
+	"""Return `key`, `label`, `icon_url` and `application` of every enabled `OAN IAM Service` row, plus `default_provider` if only one is enabled."""
 	services = settings.iam_services()
-	providers = [{"key": s.key, "label": s.label, "icon_url": s.icon or ""} for s in services]
+	providers = [
+		{"key": s.key, "label": s.label, "icon_url": s.icon or "", "application": s.application or ""}
+		for s in services
+	]
 	iam_services = [s for s in services if s.key != settings.LOCAL_LOGIN_KEY]
 	default_provider = iam_services[0].key if len(iam_services) == 1 else None
 	return success_response(data={"providers": providers, "default_provider": default_provider})

@@ -394,13 +394,19 @@ Enabled login options in display order, one button each. Read from the database 
   "message": "Success",
   "data": {
     "providers": [
-      { "key": "local", "label": "Sign in", "icon_url": "" },
+      { "key": "local", "label": "Sign in", "icon_url": "", "application": "" },
       {
         "key": "staff",
         "label": "Sign in with Staff SSO",
-        "icon_url": "/files/staff.png"
+        "icon_url": "/files/staff.png",
+        "application": "staff-app"
       },
-      { "key": "bene", "label": "Login with eSignet", "icon_url": "" }
+      {
+        "key": "bene",
+        "label": "Login with eSignet",
+        "icon_url": "",
+        "application": "bene-app"
+      }
     ]
   }
 }
