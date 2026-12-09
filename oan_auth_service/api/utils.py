@@ -36,6 +36,19 @@ class PasswordChangeRequired(frappe.AuthenticationError):
 	http_status_code = 403
 
 
+class UserNotActive(frappe.AuthenticationError):
+	"""The credentials were right, but the account is disabled (for example, its bank was suspended).
+
+	Raised only after the password has been verified, so it cannot be used to
+	find out which accounts exist: a wrong password or an unknown account still
+	gets the plain 401. It answers 403 for the same reason as PasswordChangeRequired:
+	the user can't fix this by signing in again, so a client must show the reason
+	and not treat it as an expired session.
+	"""
+
+	http_status_code = 403
+
+
 class ResponseValidationError(Exception):
 	"""An endpoint returned data that does not match its declared `response_model`.
 
@@ -935,6 +948,18 @@ def handle_api_errors(func):
 				"PASSWORD_CHANGE_REQUIRED",
 				meta=resolved_meta,
 			)
+
+		except UserNotActive as e:
+			# Ahead of the generic path for the same reason: a client branches on this code to
+			# show "account not active" instead of "wrong credentials". It is still a refused
+			# sign-in, so it is still logged as an auth failure.
+			_rollback()
+			message = get_error_message(e, _("User is not in active status."))
+			auth_failure(message)
+			frappe.local.message_log = []
+			frappe.response["http_status_code"] = 403
+			resolved_meta = _resolve_version_meta(func)
+			return error_response(message, "USER_NOT_ACTIVE", meta=resolved_meta)
 
 		except Exception as e:
 			_rollback()

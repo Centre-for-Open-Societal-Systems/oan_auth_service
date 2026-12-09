@@ -816,6 +816,7 @@ Aggregates public reference metadata, registration parameters, and domain metada
 | `401 Unauthorized`        | `AUTHENTICATION_ERROR`     | Invalid credentials, expired/replayed refresh token, or invalid/expired password reset code.                            |
 | `403 Forbidden`           | `PERMISSION_ERROR`         | Requesting a role not permitted for public self-registration.                                                           |
 | `403 Forbidden`           | `PASSWORD_CHANGE_REQUIRED` | Correct credentials, but the account holds a temporary password. Send the user to `POST /api/v1/auth/password/initial`. |
+| `403 Forbidden`           | `USER_NOT_ACTIVE`          | Login with correct credentials to a disabled account. A wrong password or unknown account is still a plain 401.         |
 | `403 Forbidden`           | `HTTPS_REQUIRED`           | Request made over plain HTTP when `jwt_enforce_https` is enabled.                                                       |
 | `429 Too Many Requests`   | `RATE_LIMIT_EXCEEDED`      | Exceeded rate limit on forgot-password or OTP verification endpoints.                                                   |
 | `502 Bad Gateway`         | `BAD_GATEWAY`              | An IAM answered a login or logout call with something unusable (wrong `base_url` or `provider_id` on the row).          |

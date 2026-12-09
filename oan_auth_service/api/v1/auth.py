@@ -34,6 +34,7 @@ from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
 	PasswordChangeRequired,
 	SafeEmail,
+	UserNotActive,
 	assemble_phone_number,
 	check_rate_limit,
 	error_response,
@@ -499,7 +500,11 @@ def login(usr: str, pwd: str, remember_me: bool = False, scope: str | list[str] 
 	# LoginManager.authenticate() owns lockout, the disabled-user check and 2FA.
 	# __new__ skips __init__, which would start a desk session and set a cookie.
 	login_manager = LoginManager.__new__(LoginManager)
-	login_manager.authenticate(user=user, pwd=pwd)
+	try:
+		login_manager.authenticate(user=user, pwd=pwd)
+	except frappe.AuthenticationError:
+		_refuse_inactive_user(user)
+		raise
 	user = login_manager.user
 
 	# After authenticate(), never before: a wrong password must still answer 401, or
@@ -694,6 +699,28 @@ def logout(refresh_token: str | None = None, access_token: str | None = None):
 	# Reports success either way. Whether a given token string was live is not
 	# something an unauthenticated caller should be able to probe for.
 	return success_response(data={"revoked": True})
+
+
+# What LoginManager.fail() leaves in frappe.local.response["message"] when the
+# password matched but the account is disabled. Frappe checks the password first,
+# then lockout, and only then this, so seeing it means the credentials were right.
+_FRAPPE_USER_DISABLED = "User disabled or missing"
+
+
+def _refuse_inactive_user(user: str) -> None:
+	"""Raise `UserNotActive` if authenticate() just refused `user` only because it is disabled.
+
+	Called from login() when authenticate() fails. A wrong password, a locked
+	account or an unknown account fails earlier in authenticate() with another
+	reason, so it returns here and login() re-raises the plain 401.
+	"""
+	if frappe.local.response.get("message") != _FRAPPE_USER_DISABLED:
+		return
+	# Also check the flag itself, so a change in Frappe's wording can only turn
+	# this off, never return the code for an account that is enabled.
+	if frappe.db.get_value("User", user, "enabled"):
+		return
+	raise UserNotActive(_("User is not in active status."))
 
 
 def _refuse_temporary_password(user: str) -> None:
