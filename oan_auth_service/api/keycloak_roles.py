@@ -6,8 +6,12 @@ module creates and deletes the client role of that name in the Keycloak client o
 
 Each login option (`OAN IAM Service`, one per realm) carries its own `admin_client_id` and
 `admin_client_secret` (a Password field, encrypted at rest): a service-account client of the option's own
-realm, allowed to manage clients there. An option without them is skipped. Realm and Keycloak URL come
-from the option's `issuer` (`https://<host>/realms/<realm>`).
+realm, allowed to manage clients there. Realm and Keycloak URL come from the option's `issuer`
+(`https://<host>/realms/<realm>`).
+
+An option without them is not skipped when the caller brought a bearer token that this same login option
+verified: Keycloak is then asked with the caller's own token, so Keycloak enforces the caller's own
+`manage-clients` right and no service account is needed. Any other option without them is skipped.
 """
 
 import frappe
@@ -27,6 +31,19 @@ class KeycloakError(frappe.ValidationError):
 	http_status_code = 502
 
 
+def _caller_token(service) -> str | None:
+	"""The caller's bearer token, if `service` (a login option) is the one that verified it.
+
+	The token is only sent to the Keycloak of the realm that issued it. A cookie session or an API key has no
+	bearer token to forward, so those callers get None.
+	"""
+	from oan_auth_service.api.middleware import bearer_token
+
+	if getattr(frappe.local, "oan_auth_login_option", None) != service.key:
+		return None
+	return bearer_token()
+
+
 def sync_role(role: str, delete: bool = False) -> list[str]:
 	"""Create (or, with `delete`, remove) the client role `role` in each Keycloak client of the login options.
 
@@ -35,12 +52,17 @@ def sync_role(role: str, delete: bool = False) -> list[str]:
 	"""
 	touched = []
 	for service in settings.iam_services():
-		if not (service.application and service.admin_client_id and "/realms/" in (service.issuer or "")):
+		if not (service.application and "/realms/" in (service.issuer or "")):
 			continue
-		secret = get_decrypted_password(
-			"OAN IAM Service", service.key, "admin_client_secret", raise_exception=False
+		secret = (
+			get_decrypted_password(
+				"OAN IAM Service", service.key, "admin_client_secret", raise_exception=False
+			)
+			if service.admin_client_id
+			else None
 		)
-		if not secret:
+		caller = None if secret else _caller_token(service)
+		if not (secret or caller):
 			continue
 		issuer = service.issuer.rstrip("/")
 		base, realm = issuer.split("/realms/", 1)
@@ -48,19 +70,22 @@ def sync_role(role: str, delete: bool = False) -> list[str]:
 			raise KeycloakError(_("Keycloak URL {0} must be https.").format(base))
 		application = service.application
 		try:
-			r = requests.post(
-				f"{issuer}/protocol/openid-connect/token",
-				data={
-					"grant_type": "client_credentials",
-					"client_id": service.admin_client_id,
-					"client_secret": secret,
-				},
-				timeout=TIMEOUT,
-				allow_redirects=False,
-			)
-			if r.status_code != 200:
-				raise KeycloakError(_("Keycloak refused the admin client ({0}).").format(r.status_code))
-			headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+			if secret:
+				r = requests.post(
+					f"{issuer}/protocol/openid-connect/token",
+					data={
+						"grant_type": "client_credentials",
+						"client_id": service.admin_client_id,
+						"client_secret": secret,
+					},
+					timeout=TIMEOUT,
+					allow_redirects=False,
+				)
+				if r.status_code != 200:
+					raise KeycloakError(_("Keycloak refused the admin client ({0}).").format(r.status_code))
+				headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+			else:
+				headers = {"Authorization": f"Bearer {caller}"}
 			clients = f"{base}/admin/realms/{realm}/clients"
 			found = requests.get(
 				clients,
@@ -69,6 +94,12 @@ def sync_role(role: str, delete: bool = False) -> list[str]:
 				timeout=TIMEOUT,
 				allow_redirects=False,
 			)
+			if caller and found.status_code in (401, 403):
+				raise KeycloakError(
+					_(
+						"Keycloak refused your token ({0}): you need the manage-clients role in realm {1}."
+					).format(found.status_code, realm)
+				)
 			if found.status_code != 200 or not found.json():
 				raise KeycloakError(
 					_("Keycloak client {0} not found in realm {1}.").format(application, realm)
