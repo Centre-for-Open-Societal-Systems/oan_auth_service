@@ -817,6 +817,7 @@ Aggregates public reference metadata, registration parameters, and domain metada
 | `403 Forbidden`           | `PERMISSION_ERROR`         | Requesting a role not permitted for public self-registration.                                                           |
 | `403 Forbidden`           | `PASSWORD_CHANGE_REQUIRED` | Correct credentials, but the account holds a temporary password. Send the user to `POST /api/v1/auth/password/initial`. |
 | `403 Forbidden`           | `USER_NOT_ACTIVE`          | Login with correct credentials to a disabled account. A wrong password or unknown account is still a plain 401.         |
+| `403 Forbidden`           | _set by the app_           | Login with correct credentials refused by a consuming app's `oan_auth_on_password_login` hook (e.g. `BANK_NOT_ACTIVE`). |
 | `403 Forbidden`           | `HTTPS_REQUIRED`           | Request made over plain HTTP when `jwt_enforce_https` is enabled.                                                       |
 | `429 Too Many Requests`   | `RATE_LIMIT_EXCEEDED`      | Exceeded rate limit on forgot-password or OTP verification endpoints.                                                   |
 | `502 Bad Gateway`         | `BAD_GATEWAY`              | An IAM answered a login or logout call with something unusable (wrong `base_url` or `provider_id` on the row).          |

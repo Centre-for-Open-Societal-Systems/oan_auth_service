@@ -640,7 +640,10 @@ Always escape values in SQL fragments with `frappe.db.escape`.
   worker process has it. Do not register inside a request handler.
 - Extend shared behaviour through the published hooks, not by importing private
   functions: `on_user_registered`, `on_user_profile`, `on_access_token_claims`,
-  `on_metadata`. A hook that fails during registration aborts the account creation.
+  `on_metadata`, `oan_auth_on_password_login`. A hook that fails during registration
+  aborts the account creation. `oan_auth_on_password_login(user)` runs only after the
+  password has been verified; it refuses the login by raising
+  `LoginRefused(message, code)`, which answers 403 with the app's `code`.
 - Put service-specific data in a namespaced profile, not in the shared token claims.
 - A shared library contains no business rules owned by a single service.
 

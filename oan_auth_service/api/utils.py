@@ -49,6 +49,23 @@ class UserNotActive(frappe.AuthenticationError):
 	http_status_code = 403
 
 
+class LoginRefused(frappe.AuthenticationError):
+	"""A consuming app refused a password login whose credentials were right.
+
+	Raised from an `oan_auth_on_password_login` hook (see `login()` in
+	api/v1/auth.py), which runs only after the password has been verified, so the
+	code cannot be used to find out which accounts exist. `code` is the app's own
+	error code (for example BANK_NOT_ACTIVE): this app does not know the app's
+	rules, it only passes the reason on. 403 for the same reason as UserNotActive.
+	"""
+
+	http_status_code = 403
+
+	def __init__(self, message: str, code: str):
+		super().__init__(message)
+		self.code = code
+
+
 class ResponseValidationError(Exception):
 	"""An endpoint returned data that does not match its declared `response_model`.
 
@@ -960,6 +977,16 @@ def handle_api_errors(func):
 			frappe.response["http_status_code"] = 403
 			resolved_meta = _resolve_version_meta(func)
 			return error_response(message, "USER_NOT_ACTIVE", meta=resolved_meta)
+
+		except LoginRefused as e:
+			# Same as UserNotActive, with the code chosen by the app whose hook refused the login.
+			_rollback()
+			message = get_error_message(e, _("Sign-in is not allowed for this account."))
+			auth_failure(message)
+			frappe.local.message_log = []
+			frappe.response["http_status_code"] = 403
+			resolved_meta = _resolve_version_meta(func)
+			return error_response(message, e.code, meta=resolved_meta)
 
 		except Exception as e:
 			_rollback()

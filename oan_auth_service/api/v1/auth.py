@@ -510,7 +510,9 @@ def login(usr: str, pwd: str, remember_me: bool = False, scope: str | list[str] 
 	# After authenticate(), never before: a wrong password must still answer 401, or
 	# this response would tell an anonymous caller which accounts hold a temporary
 	# password. Reaching here means the credentials were right, so it is safe to say
-	# what is wrong with the account.
+	# what is wrong with the account. The apps' checks go first: a user an app refuses
+	# (for example, one whose bank is suspended) gains nothing by changing the password.
+	run_password_login_hooks(user)
 	_refuse_temporary_password(user)
 
 	roles = tokens.resolve_roles(user)
@@ -710,7 +712,8 @@ _FRAPPE_USER_DISABLED = "User disabled or missing"
 def _refuse_inactive_user(user: str) -> None:
 	"""Raise `UserNotActive` if authenticate() just refused `user` only because it is disabled.
 
-	Called from login() when authenticate() fails. A wrong password, a locked
+	If a password-login hook refuses the user first, its `LoginRefused` is raised
+	instead. Called from login() when authenticate() fails. A wrong password, a locked
 	account or an unknown account fails earlier in authenticate() with another
 	reason, so it returns here and login() re-raises the plain 401.
 	"""
@@ -720,7 +723,31 @@ def _refuse_inactive_user(user: str) -> None:
 	# this off, never return the code for an account that is enabled.
 	if frappe.db.get_value("User", user, "enabled"):
 		return
+	# An app's reason is more specific than "disabled": a consuming app may disable
+	# an account because of something it owns (a suspended bank), and its hook names that.
+	run_password_login_hooks(user)
 	raise UserNotActive(_("User is not in active status."))
+
+
+PASSWORD_LOGIN_HOOK = "oan_auth_on_password_login"
+
+
+def run_password_login_hooks(user: str) -> None:
+	"""Call every `oan_auth_on_password_login` hook, in app install order.
+
+	Hook contract:
+	    def on_password_login(user: str) -> None:
+	        # Raise LoginRefused(message, code) to refuse the login with the app's own code.
+
+	login() calls this only once the password has been verified (on success, and
+	when Frappe refused the account only because it is disabled), so a hook may
+	say what is wrong with the account without telling an anonymous caller which
+	accounts exist. Every exception propagates: a broken hook refuses the login
+	(handle_api_errors answers 500 and logs the traceback), it never lets the user
+	in without the check it exists for, as `oan_auth_on_delegated_login` does.
+	"""
+	for hook_path in frappe.get_hooks(PASSWORD_LOGIN_HOOK):
+		frappe.get_attr(hook_path)(user=user)
 
 
 def _refuse_temporary_password(user: str) -> None:
