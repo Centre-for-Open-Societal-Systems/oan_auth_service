@@ -8,7 +8,7 @@ import uuid
 from unittest import mock
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase
 from werkzeug.wrappers import Response
 
 from oan_auth_service.api import operational_log as oplog
@@ -61,7 +61,7 @@ class CapturedLog:
 		return [e for e in self.events if e["event"] == event]
 
 
-class LogCase(FrappeTestCase):
+class LogCase(IntegrationTestCase):
 	def setUp(self):
 		super().setUp()
 		self._reset_request_state()
@@ -78,7 +78,7 @@ class LogCase(FrappeTestCase):
 			self.assertNotIn(secret, text, msg=f"{secret!r} reached the log")
 
 
-class TestMasking(FrappeTestCase):
+class TestMasking(IntegrationTestCase):
 	def test_contact_details_are_masked(self):
 		self.assertEqual(oplog.mask_email(EMAIL), "j***@example.com")
 		self.assertEqual(oplog.mask_phone(PHONE), "***44")
@@ -941,7 +941,7 @@ class TestErrorLogging(LogCase):
 		self.assertEqual(envelope["request_id"], "trace-abc-12345")
 
 
-class TestLoggerConfiguration(FrappeTestCase):
+class TestLoggerConfiguration(IntegrationTestCase):
 	def _fresh_logger(self):
 		"""Forget the configured logger, and put everything back afterwards."""
 		key = oplog._LOGGER_KEY
@@ -1051,7 +1051,7 @@ class TestLoggerConfiguration(FrappeTestCase):
 		frappe.local.oan_error_code = None
 
 
-class TestScope(FrappeTestCase):
+class TestScope(IntegrationTestCase):
 	def test_the_shared_namespace_and_registered_namespaces_are_in_scope(self):
 		from oan_auth_service.api.middleware import register_namespace
 
