@@ -12,6 +12,9 @@ realm, allowed to manage clients there. Realm and Keycloak URL come from the opt
 An option without them is not skipped when the caller brought a bearer token that this same login option
 verified: Keycloak is then asked with the caller's own token, so Keycloak enforces the caller's own
 `manage-clients` right and no service account is needed. Any other option without them is skipped.
+
+`client_role_names` reads the roles that already exist on those Keycloak clients. The admin API uses it to treat a
+role outside the service prefix as managed once someone has put it in Keycloak first.
 """
 
 import frappe
@@ -44,6 +47,84 @@ def _caller_token(service) -> str | None:
 	return bearer_token()
 
 
+def _admin_headers(service, issuer: str, secret: str | None, caller: str | None) -> dict:
+	"""The Authorization header for Keycloak: the admin client's token, or else the caller's own."""
+	if not secret:
+		return {"Authorization": f"Bearer {caller}"}
+	r = requests.post(
+		f"{issuer}/protocol/openid-connect/token",
+		data={
+			"grant_type": "client_credentials",
+			"client_id": service.admin_client_id,
+			"client_secret": secret,
+		},
+		timeout=TIMEOUT,
+		allow_redirects=False,
+	)
+	if r.status_code != 200:
+		raise KeycloakError(_("Keycloak refused the admin client ({0}).").format(r.status_code))
+	return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def client_role_names() -> set[str]:
+	"""Names of the roles that exist on the Keycloak client of each login option, asked once per request.
+
+	Fails closed: an option Keycloak cannot be asked about, or that this caller has no way to ask, adds nothing,
+	so a role is never treated as managed on a guess. The failure is logged.
+	"""
+	cached = getattr(frappe.local, "oan_keycloak_role_names", None)
+	if cached is not None:
+		return cached
+	names: set[str] = set()
+	asked = set()
+	for service in settings.iam_services():
+		if not (service.application and "/realms/" in (service.issuer or "")):
+			continue
+		issuer = service.issuer.rstrip("/")
+		if (issuer, service.application) in asked:
+			continue
+		secret = (
+			get_decrypted_password(
+				"OAN IAM Service", service.key, "admin_client_secret", raise_exception=False
+			)
+			if service.admin_client_id
+			else None
+		)
+		caller = None if secret else _caller_token(service)
+		base, realm = issuer.split("/realms/", 1)
+		if not (secret or caller) or not is_secure_url(base):
+			continue
+		asked.add((issuer, service.application))
+		try:
+			headers = _admin_headers(service, issuer, secret, caller)
+			clients = f"{base}/admin/realms/{realm}/clients"
+			found = requests.get(
+				clients,
+				params={"clientId": service.application},
+				headers=headers,
+				timeout=TIMEOUT,
+				allow_redirects=False,
+			)
+			if found.status_code != 200 or not found.json():
+				raise KeycloakError(f"client lookup answered {found.status_code}")
+			roles = requests.get(
+				f"{clients}/{found.json()[0]['id']}/roles",
+				params={"max": 1000},
+				headers=headers,
+				timeout=TIMEOUT,
+				allow_redirects=False,
+			)
+			if roles.status_code != 200:
+				raise KeycloakError(f"role list answered {roles.status_code}")
+			names.update(r["name"] for r in roles.json())
+		except (requests.RequestException, ValueError, KeyError, KeycloakError) as exc:
+			frappe.logger("oan_auth_service").warning(
+				"Could not list the Keycloak roles of %s in %s: %s", service.application, issuer, exc
+			)
+	frappe.local.oan_keycloak_role_names = names
+	return names
+
+
 def sync_role(role: str, delete: bool = False) -> list[str]:
 	"""Create (or, with `delete`, remove) the client role `role` in each Keycloak client of the login options.
 
@@ -70,22 +151,7 @@ def sync_role(role: str, delete: bool = False) -> list[str]:
 			raise KeycloakError(_("Keycloak URL {0} must be https.").format(base))
 		application = service.application
 		try:
-			if secret:
-				r = requests.post(
-					f"{issuer}/protocol/openid-connect/token",
-					data={
-						"grant_type": "client_credentials",
-						"client_id": service.admin_client_id,
-						"client_secret": secret,
-					},
-					timeout=TIMEOUT,
-					allow_redirects=False,
-				)
-				if r.status_code != 200:
-					raise KeycloakError(_("Keycloak refused the admin client ({0}).").format(r.status_code))
-				headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
-			else:
-				headers = {"Authorization": f"Bearer {caller}"}
+			headers = _admin_headers(service, issuer, secret, caller)
 			clients = f"{base}/admin/realms/{realm}/clients"
 			found = requests.get(
 				clients,
