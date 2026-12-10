@@ -987,8 +987,9 @@ paths:
       tags:
       - Admin
       summary: 'Admin: create a role'
-      description: Create a role for this service. The name must be a configured service prefix, or start
-        with one and a space. The role has no desk access and no permissions until you grant them.
+      description: Create a role for this service. The name needs no service prefix, but a role outside the
+        prefix is not listed or managed by the other admin endpoints. The role has no desk access and no
+        permissions until you grant them.
       operationId: post_api_v1_admin_roles
       responses:
         '201':

@@ -971,14 +971,14 @@ def _role_row(role: str) -> dict:
 	methods=("POST",),
 	status=201,
 	summary="Admin: create a role",
-	description="Create a role for this service. The name must be a configured service prefix, or start with one and a space. The role has no desk access and no permissions until you grant them.",
+	description="Create a role for this service. The name needs no service prefix, but a role outside the prefix is not listed or managed by the other admin endpoints. The role has no desk access and no permissions until you grant them.",
 )
 @validate_request(AdminCreateRoleSchema)
 @handle_api_errors
 @require_rule("Role", "create")
 def create_role(role: str):
 	role = role.strip()
-	if not role or not _in_scope(role) or role in _AMBIENT_ROLES:
+	if not role or role in _RESERVED_ROLES:
 		frappe.throw(_("Role '{0}' cannot be created").format(role), frappe.ValidationError)
 	if frappe.db.exists("Role", role):
 		frappe.throw(_("Role '{0}' already exists").format(role), frappe.DuplicateEntryError)
