@@ -177,12 +177,17 @@ class TestIAMLoginDiscovery(unittest.TestCase):
 		self.assertEqual(
 			ours,
 			[
-				{"key": STAFF, "label": "Sign in with Staff SSO", "icon_url": "/files/staff.png"},
-				{"key": AGENT, "label": "Sign in as field agent", "icon_url": ""},
+				{
+					"key": STAFF,
+					"label": "Sign in with Staff SSO",
+					"icon_url": "/files/staff.png",
+					"application": "staff-app",
+				},
+				{"key": AGENT, "label": "Sign in as field agent", "icon_url": "", "application": "agent-app"},
 			],
 		)
 		for provider in body["data"]["providers"]:
-			self.assertEqual(set(provider), {"key", "label", "icon_url"})
+			self.assertEqual(set(provider), {"key", "label", "icon_url", "application"})
 		self.assertEqual(self.iam.calls, [])
 
 	def test_providers_includes_local_row(self):

@@ -16,6 +16,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from oan_auth_service.api.field_errors import validation_codes, validation_details
 from oan_auth_service.api.jwt_keys import JWTKeyConfigurationError
+from oan_auth_service.api.operational_log import auth_failure
 
 
 class _DummyException(Exception):
@@ -30,6 +31,19 @@ class PasswordChangeRequired(frappe.AuthenticationError):
 	caller did nothing wrong: a 401 reads to a client as an expired session and
 	sends the user to a global sign-out, when the right next screen is
 	"choose a new password".
+	"""
+
+	http_status_code = 403
+
+
+class UserNotActive(frappe.AuthenticationError):
+	"""The credentials were right, but the account is disabled (for example, its bank was suspended).
+
+	Raised only after the password has been verified, so it cannot be used to
+	find out which accounts exist: a wrong password or an unknown account still
+	gets the plain 401. It answers 403 for the same reason as PasswordChangeRequired:
+	the user can't fix this by signing in again, so a client must show the reason
+	and not treat it as an expired session.
 	"""
 
 	http_status_code = 403
@@ -130,7 +144,7 @@ def validate_mobile(v: str | None) -> str:
 
 	if parsed is None or phonenumbers.number_type(parsed) not in _MOBILE_TYPES:
 		frappe.throw(
-			_("Enter a mobile number in international format, e.g. +251911223344: {0}").format(raw),
+			_("Enter a valid mobile number in international format, e.g. +251911223344"),
 			frappe.ValidationError,
 		)
 
@@ -414,6 +428,50 @@ def require_role(roles: list[str]):
 	return decorator
 
 
+# Doctypes whose meta keeps its standard rules whatever `Custom DocPerm` holds.
+_STANDARD_PERMISSIONS_ONLY = frozenset({"DocType", "DocField", "DocPerm", "Custom DocPerm"})
+
+
+def require_rule(doctype: str, ptype: str):
+	"""Reject the call unless a role the caller holds grants `ptype` on `doctype` outright.
+
+	Stricter than `require_permission`: rules limited to the owner (`if_owner`) or to a permission
+	level do not count. Frappe lets every user read the `User` doctype under such a rule, and a
+	doctype-level check would let them through.
+
+	Frappe never applies custom rules to `DocType`, `DocField`, `DocPerm` and `Custom DocPerm`
+	(`Meta.set_custom_permissions` skips them), so for those the `Custom DocPerm` rows count in
+	addition to the standard rules.
+	"""
+
+	def decorator(fn):
+		@wraps(fn)
+		def wrapper(*args, **kwargs):
+			if frappe.session.user != "Administrator":
+				roles = set(frappe.get_roles(frappe.session.user))
+				if doctype in _STANDARD_PERMISSIONS_ONLY:
+					rules = [
+						*frappe.get_meta(doctype).permissions,
+						*frappe.get_all("Custom DocPerm", filters={"parent": doctype}, fields=["*"]),
+					]
+				else:
+					rules = frappe.get_meta(doctype).permissions
+				if not any(
+					r.role in roles and not r.permlevel and not r.if_owner and r.get(ptype) for r in rules
+				):
+					frappe.throw(
+						_("Only a role with {0} permission on {1} can perform this action.").format(
+							ptype, doctype
+						),
+						frappe.PermissionError,
+					)
+			return fn(*args, **kwargs)
+
+		return wrapper
+
+	return decorator
+
+
 def require_permission(doctype: str, ptype: str):
 	"""Reject the call unless the caller holds `ptype` on `doctype` through DocPerm.
 
@@ -509,7 +567,9 @@ def parse_multi_value(value, allowed=None) -> list[str]:
 
 
 def to_tz_aware_iso(dt) -> str | None:
-	"""Convert a naive Frappe datetime (stored in the system timezone) to an ISO 8601 UTC string ending in `Z`."""
+	"""Convert a naive Frappe datetime (stored in the system timezone) to an ISO 8601 UTC string ending in `Z`.
+
+	Microseconds are kept: cursors are built from this string and compared back against the stored value."""
 	if not dt:
 		return None
 	from datetime import UTC
@@ -520,7 +580,7 @@ def to_tz_aware_iso(dt) -> str | None:
 	dt_obj = get_datetime(dt)
 	system_tz = pytz.timezone(get_system_timezone())
 	utc = system_tz.localize(dt_obj).astimezone(UTC)
-	return utc.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+	return utc.isoformat().replace("+00:00", "Z")
 
 
 def from_tz_aware_iso(value):
@@ -685,6 +745,8 @@ def error_response(
 	req_id = getattr(frappe.local, "request_id", None)
 	if req_id:
 		res["request_id"] = req_id
+	# For the request log, which would otherwise have to read it back out of the response body.
+	frappe.local.oan_error_code = code
 	return res
 
 
@@ -697,7 +759,8 @@ def _resolve_version_meta(func, explicit_meta: dict | None = None) -> dict:
 		try:
 			parts = mod_name.split(".api.")
 			base_pkg = parts[0] + ".api"
-			ver_candidate = parts[1].split(".")[0]
+			# A handler outside a `v1` package names its version with an `api_version` attribute.
+			ver_candidate = getattr(func, "api_version", None) or parts[1].split(".")[0]
 
 			import importlib
 
@@ -746,6 +809,12 @@ _ERROR_CODES = {
 	503: "SERVICE_UNAVAILABLE",
 }
 
+
+def error_code_for(status: int) -> str:
+	"""The envelope `code` for an HTTP `status`."""
+	return _ERROR_CODES.get(status, "INTERNAL_ERROR" if status >= 500 else "GENERIC_ERROR")
+
+
 _DEFAULT_MESSAGES = {
 	400: "Validation Error",
 	401: "Authentication failed",
@@ -790,18 +859,6 @@ def handle_api_errors(func):
 
 	@wraps(func)
 	def wrapper(*args, **kwargs):
-		if not getattr(frappe.local, "request_id", None):
-			req_id = None
-			if frappe.request:
-				headers = getattr(frappe.request, "headers", None)
-				environ = getattr(frappe.request, "environ", None)
-				req_id = (headers.get("X-Request-Id") if headers else None) or (
-					environ.get("REQUEST_ID") if environ else None
-				)
-			if not req_id:
-				req_id = str(uuid.uuid4())
-			frappe.local.request_id = req_id
-
 		try:
 			res = func(*args, **kwargs)
 
@@ -892,10 +949,22 @@ def handle_api_errors(func):
 				meta=resolved_meta,
 			)
 
+		except UserNotActive as e:
+			# Ahead of the generic path for the same reason: a client branches on this code to
+			# show "account not active" instead of "wrong credentials". It is still a refused
+			# sign-in, so it is still logged as an auth failure.
+			_rollback()
+			message = get_error_message(e, _("User is not in active status."))
+			auth_failure(message)
+			frappe.local.message_log = []
+			frappe.response["http_status_code"] = 403
+			resolved_meta = _resolve_version_meta(func)
+			return error_response(message, "USER_NOT_ACTIVE", meta=resolved_meta)
+
 		except Exception as e:
 			_rollback()
 			status = _http_status_for(e)
-			code = _ERROR_CODES.get(status, "INTERNAL_ERROR" if status >= 500 else "GENERIC_ERROR")
+			code = error_code_for(status)
 
 			# Log server faults, plus constraint errors: those are 4xx to the caller
 			# but usually signal a schema or race problem worth investigating.
@@ -921,6 +990,11 @@ def handle_api_errors(func):
 				if status >= 500
 				else get_error_message(e, _(_DEFAULT_MESSAGES.get(status, "Request could not be processed")))
 			)
+
+			# An endpoint that refuses a credential (a wrong password, a bad refresh token) is
+			# decided here; the middleware records the ones it refuses itself.
+			if status == 401:
+				auth_failure(message)
 
 			frappe.local.message_log = []
 			frappe.response["http_status_code"] = status

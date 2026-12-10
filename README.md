@@ -69,20 +69,30 @@ The app includes a declarative Werkzeug REST Router (`oan_auth_service.api.route
 
 All require a bearer token for a user holding `System Manager` or `Administrator`. `{id}` is the user id only; find a user by email or phone with the list filters, so personal data never lands in access logs.
 
-| Method   | REST Path                                     | Description                                                                                |
-| -------- | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `GET`    | `/api/v1/admin/users`                         | List users (`search`, `email`, `phone_number`, `role`, `enabled`, `page`, `page_size`)     |
-| `POST`   | `/api/v1/admin/users`                         | Onboard a user with a temporary password; `201`, no tokens                                 |
-| `GET`    | `/api/v1/admin/users/{id}`                    | User details, roles and app profiles                                                       |
-| `PATCH`  | `/api/v1/admin/users/{id}`                    | Change name, login email, mobile; `{"enabled": false}` disables and revokes refresh tokens |
-| `DELETE` | `/api/v1/admin/users/{id}/sessions`           | Revoke every refresh token                                                                 |
-| `POST`   | `/api/v1/admin/users/{id}/temporary-password` | Issue a temporary password (a generated one is returned once)                              |
-| `GET`    | `/api/v1/admin/users/{id}/roles`              | List the user's roles                                                                      |
-| `POST`   | `/api/v1/admin/users/{id}/roles`              | Grant roles (`{"roles": [...]}`)                                                           |
-| `DELETE` | `/api/v1/admin/users/{id}/roles/{role}`       | Revoke a role                                                                              |
-| `GET`    | `/api/v1/admin/roles`                         | List assignable roles                                                                      |
+| Method   | REST Path                                          | Description                                                                                |
+| -------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `GET`    | `/api/v1/admin/users`                              | List users (`search`, `email`, `phone_number`, `role`, `enabled`, `page`, `page_size`)     |
+| `POST`   | `/api/v1/admin/users`                              | Onboard a user with a temporary password; `201`, no tokens                                 |
+| `GET`    | `/api/v1/admin/users/{id}`                         | User details, roles and app profiles                                                       |
+| `DELETE` | `/api/v1/admin/users/{id}`                         | Permanently delete a user (prefer disabling)                                               |
+| `PATCH`  | `/api/v1/admin/users/{id}`                         | Change name, login email, mobile; `{"enabled": false}` disables and revokes refresh tokens |
+| `DELETE` | `/api/v1/admin/users/{id}/sessions`                | Revoke every refresh token                                                                 |
+| `POST`   | `/api/v1/admin/users/{id}/temporary-password`      | Issue a temporary password (a generated one is returned once)                              |
+| `GET`    | `/api/v1/admin/users/{id}/roles`                   | List the user's roles                                                                      |
+| `POST`   | `/api/v1/admin/users/{id}/roles`                   | Grant roles (`{"roles": [...]}`)                                                           |
+| `DELETE` | `/api/v1/admin/users/{id}/roles/{role}`            | Revoke a role                                                                              |
+| `GET`    | `/api/v1/admin/roles`                              | List assignable roles                                                                      |
+| `POST`   | `/api/v1/admin/roles`                              | Create a service role (`{"role": "..."}`)                                                  |
+| `GET`    | `/api/v1/admin/roles/{role}`                       | Get a role and its user count                                                              |
+| `PATCH`  | `/api/v1/admin/roles/{role}`                       | Enable or disable a role (`{"disabled": true}`)                                            |
+| `DELETE` | `/api/v1/admin/roles/{role}`                       | Delete a role created through the API, if no user holds it                                 |
+| `GET`    | `/api/v1/admin/users/{id}/user-permissions`        | List the user's record restrictions                                                        |
+| `POST`   | `/api/v1/admin/users/{id}/user-permissions`        | Restrict the user to one record of a service doctype                                       |
+| `DELETE` | `/api/v1/admin/users/{id}/user-permissions/{name}` | Remove a record restriction                                                                |
+| `PUT`    | `/api/v1/admin/credentials`                        | Set the Keycloak admin client id and secret on the matching login option                   |
+| `GET`    | `/api/v1/admin/permissions/catalogue`              | Roles, doctypes and rights that `PUT /permissions` accepts                                 |
 
-There is no `DELETE` on a user: hard deletion would orphan records consuming apps linked to it. The `Administrator` account and the caller's own account cannot be disabled or have roles changed. Only the `Administrator` user may grant the `Administrator` role. Roles of IAM-delegated accounts are refused, since IAM overwrites them at login.
+`DELETE` on a user is permanent and does not touch records consuming apps linked to it; prefer disabling with `PATCH`. The `Administrator` account and the caller's own account cannot be disabled, deleted or have roles changed. Only the `Administrator` user may grant the `Administrator` role. Roles of IAM-delegated accounts are refused, since IAM overwrites them at login.
 
 ### HTTPS Transport Security
 
@@ -113,6 +123,23 @@ def submit_grievance(**kwargs): ...
 @route("/<grievance_id>", methods=("GET",))
 def get_grievance(grievance_id: str): ...
 ```
+
+### Idempotent POSTs
+
+A client on a flaky network retries a POST, and without protection one tap can create two records. Put `@idempotent` innermost, under `@handle_api_errors`, and the endpoint runs at most once per `Idempotency-Key` header:
+
+```python
+from oan_auth_service.api.idempotency import idempotent
+
+
+@route("/applications", methods=("POST",))
+@validate_request(CreateApplication)
+@handle_api_errors
+@idempotent
+def create_application(**kwargs): ...
+```
+
+The key is stored in the `OAN Idempotency Key` doctype, in the same transaction as the endpoint's own writes, so both are committed or both are rolled back. A retry gets the stored response (encrypted at rest) with `Idempotency-Replayed: true`; a retry while the first request is still running gets 409; the same key with a different body gets 422; a malformed key gets 400. Limits and logging are in `docs/IDEMPOTENCY.md`. The key is scoped to the caller, the method and the path. Without the header the endpoint runs as before, unless you pass `@idempotent(required=True)`. Rows are deleted a day after they are written, which is how long a retry is recognised. Do not commit inside the endpoint before it returns.
 
 ## Consuming this app
 
@@ -165,7 +192,7 @@ Each IAM row needs `application` or at least one default role. Rows are cached (
 
 ### Endpoints
 
-- `GET /api/v1/auth/iam/providers` (guest): enabled rows in `sort_order`, `key`, `label` and `icon_url` only. No IAM call. Key `local` means "show the password form" (`POST /api/v1/auth/login`).
+- `GET /api/v1/auth/iam/providers` (guest): enabled rows in `sort_order`, with `key`, `label`, `icon_url` and `application` (the Keycloak client the row reads roles under, empty for `local`). No secrets, no IAM call. Key `local` means "show the password form" (`POST /api/v1/auth/login`).
 - `POST /api/v1/auth/iam/login {key, return_url}` (guest): checks `return_url`'s origin against the row's `return_origins` (IAM does not check it, so this is the open-redirect guard), calls IAM's `start_authentication_transaction`, and returns `{redirect_url, iam, cookie_prefix}`. Unknown, disabled or `local` key, or a bad `return_url`: `400`, no IAM call. IAM answered unusably: `502`. IAM down: `503`.
 - `POST /api/v1/auth/refresh` and `POST /api/v1/auth/logout` serve IAM sessions too. Send exactly one of `refresh_token` (this app's session, unchanged) or `access_token` (an IAM token, expired is fine, in the body because the middleware would refuse an expired Bearer). The token's `iss` picks the row, as in validation; the client sends no key. This app's own issuer: `400`. Unknown issuer: `401`, no IAM call. Forward the row's `<prefix>X-Access-Token`, `X-ID-Token` and `X-Session-Id` cookies and relay every `Set-Cookie` of the response:
   - refresh calls IAM's `get_user_profile`, which refreshes from its session cookie, and returns `{refreshed}`; `401` when the session is over (log the user out), `503` when IAM is down (keep the session);

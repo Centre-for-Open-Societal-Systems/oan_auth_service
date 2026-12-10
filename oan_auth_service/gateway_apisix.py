@@ -205,16 +205,26 @@ AUTH_TIER_OVERRIDES = {
 	("POST", "/v1/admin/users"): "auth-admin",
 	("GET", "/v1/admin/users/{user_id}"): "auth-admin",
 	("PATCH", "/v1/admin/users/{user_id}"): "auth-admin",
+	("DELETE", "/v1/admin/users/{user_id}"): "auth-admin",
 	("DELETE", "/v1/admin/users/{user_id}/sessions"): "auth-admin",
 	("POST", "/v1/admin/users/{user_id}/temporary-password"): "auth-admin",
 	("GET", "/v1/admin/users/{user_id}/roles"): "auth-admin",
 	("POST", "/v1/admin/users/{user_id}/roles"): "auth-admin",
 	("DELETE", "/v1/admin/users/{user_id}/roles/{role}"): "auth-admin",
 	("GET", "/v1/admin/roles"): "auth-admin",
+	("POST", "/v1/admin/roles"): "auth-admin",
+	("GET", "/v1/admin/roles/{role}"): "auth-admin",
+	("PATCH", "/v1/admin/roles/{role}"): "auth-admin",
+	("DELETE", "/v1/admin/roles/{role}"): "auth-admin",
+	("GET", "/v1/admin/users/{user_id}/user-permissions"): "auth-admin",
+	("POST", "/v1/admin/users/{user_id}/user-permissions"): "auth-admin",
+	("DELETE", "/v1/admin/users/{user_id}/user-permissions/{name}"): "auth-admin",
+	("GET", "/v1/admin/permissions/catalogue"): "auth-admin",
 	("GET", "/v1/admin/permissions"): "auth-admin",
 	("PUT", "/v1/admin/permissions"): "auth-admin",
 	("DELETE", "/v1/admin/permissions"): "auth-admin",
 	("POST", "/v1/admin/permissions/reset"): "auth-admin",
+	("PUT", "/v1/admin/credentials"): "auth-admin",
 	("GET", "/v1/notifications"): "auth-session",
 	("PATCH", "/v1/notifications"): "auth-session",
 	("DELETE", "/v1/notifications"): "auth-session",
@@ -250,6 +260,24 @@ def jwt_issuer_consumer() -> dict[str, Any]:
 				"public_key": public_key,
 			}
 		},
+	}
+
+
+# Key-auth consumers whose routes live in more than one app, such as the IVR vendor that
+# calls both A2C and grievance, with one key. In Kubernetes they belong to the shared
+# APISIX release (oan-helm `environments/<env>/values/apisix.yaml`, `extraDeploy`), not
+# to an app chart, so app charts only name them in `consumer-restriction`.
+IVR_VENDOR_CONSUMER = "oan-ivr-vendor"
+SHARED_CONSUMERS = {IVR_VENDOR_CONSUMER: "OAN_IVR_VENDOR_KEY"}
+
+
+def shared_consumer(name: str, app: str) -> dict[str, Any]:
+	"""A shared consumer for the app's ADC document, its key read by APISIX from its own
+	environment. Not rendered into the app's Helm chart."""
+	return {
+		"username": name,
+		"labels": {"app": app},
+		"plugins": {"key-auth": {"key": f"$env://{SHARED_CONSUMERS[name]}"}},
 	}
 
 
@@ -338,8 +366,8 @@ def build_document(
 	`hosts` restricts the app's routes to those Host headers, so several apps with the
 	same `/v1/auth/*` paths can share one APISIX. Without it the routes match any host.
 
-	Each tier's routes share one limit-count counter per (app, tier, auth): a tier's
-	limit applies to the tier as a whole, not once per HTTP method or route.
+	Each route carries its tier's limit-count and counts on its own: a tier's limit applies per
+	(tier, auth, method) route, not to the tier as a whole.
 
 	Route paths come from the public spec (`/v1/...`), the only spelling the gateway
 	serves. A service-level `proxy-rewrite` sends them to Frappe as `/api/v1/...`.
@@ -353,9 +381,11 @@ def build_document(
 	adc_routes = []
 	for (tier, auth, method), uris in sorted(groups.items()):
 		plugins = {"limit-count": limit_count(tiers[tier], gateway_jwt, auth)}
-		# `group` makes routes with the same group share a counter. Routes in one
-		# (tier, auth) group carry identical limit-count settings, as APISIX requires.
-		plugins["limit-count"]["group"] = f"{app}:{tier}:{auth}"
+		# No `group`: APISIX 3.19 rejects `group` together with `rules` ("group and rules cannot be
+		# specified at the same time"), which left every route unapplied. Counters are per route.
+		# TODO: move the tier limit into one shared policy per (tier, auth) so a tier counts as a whole
+		# again: an ApisixPluginConfig (its counter is shared by the routes that use it, also with
+		# `rules`), then per-consumer plans and a global per-IP rule in the central gateway config.
 		if auth == "bearer" and gateway_jwt:
 			plugins["jwt-auth"] = jwt_auth()
 		adc_routes.append(
@@ -560,6 +590,7 @@ HELM_COMMON_VALUES = {
 	"APISIX_REDIS_HOST": ".Values.redis.host",
 	"INGRESS_CLASS_NAME": ".Values.ingressClassName",
 }
+SHARED_CONSUMER_NAMESPACE = 'required "sharedConsumerNamespace is required" .Values.sharedConsumerNamespace'
 HELM_LISTS = {
 	"__HOSTS__": ".Values.hosts",
 	"__REALTIME_ORIGINS__": ".Values.realtimeAllowedOrigins",
@@ -607,8 +638,11 @@ def to_crd_plugins(plugins: dict[str, Any]) -> list[dict[str, Any]]:
 			config["whitelist"] = ["__IP_ALLOWLIST__"]
 		if name == "consumer-restriction":
 			# The Ingress Controller names an ApisixConsumer's APISIX consumer
-			# `<namespace>_<name>`.
-			config["whitelist"] = [f"{{{{ .Release.Namespace }}}}_{c}" for c in config["whitelist"]]
+			# `<namespace>_<name>`. A shared consumer lives in the APISIX release's namespace.
+			config["whitelist"] = [
+				f"{{{{ {SHARED_CONSUMER_NAMESPACE if c in SHARED_CONSUMERS else '.Release.Namespace'} }}}}_{c}"
+				for c in config["whitelist"]
+			]
 		out.append({"name": name, "enable": True, "config": config})
 	return out
 
@@ -645,7 +679,8 @@ def to_crd_upstream(
 	missing = [k for k in ("pass_host", "retries", "timeout") if k not in up]
 	if missing:
 		raise GatewayConfigError(f"Upstream of service {service['name']} lacks: {', '.join(missing)}.")
-	spec: dict[str, Any] = {}
+	# Without it the ingress controller ignores the upstream and the route fails.
+	spec: dict[str, Any] = {"ingressClassName": "${INGRESS_CLASS_NAME}"}
 	if external:
 		spec["externalNodes"] = [{"type": "Domain", "name": external[0], "port": external[1]}]
 	spec |= {"scheme": up["scheme"], "passHost": up["pass_host"]}
@@ -772,7 +807,7 @@ def write_helm_templates(
 
 	One ApisixRoute per ADC service, one ApisixUpstream per backend Service carrying the
 	service's upstream settings (rewritten Host, timeouts, retries), and one
-	ApisixConsumer per consumer. `backends` maps each ADC service name to the
+	ApisixConsumer per consumer, except the SHARED_CONSUMERS. `backends` maps each ADC service name to the
 	`(service name, port)` placeholders of its Kubernetes Service, plus optionally an
 	external host placeholder for a gateway in another cluster (see helm_external).
 	`values` maps the app's own placeholders to `.Values` paths, on top of
@@ -785,21 +820,28 @@ def write_helm_templates(
 		backend = {"serviceName": svc_name, "servicePort": svc_port}
 		if ext_host:
 			external.append((svc_name, svc_port, ext_host[0]))
+		# The controller names each route `<namespace>_<ApisixRoute>_<rule>`. Each app
+		# gateway has its own namespace, so both names drop the app prefix.
+		rules = [
+			to_crd_route(
+				{**r, "name": r["name"].removeprefix(f"{app}-")}, service.get("plugins", {}), backend
+			)
+			for r in service["routes"]
+		]
 		routes.append(
 			{
 				"apiVersion": "apisix.apache.org/v2",
 				"kind": "ApisixRoute",
-				"metadata": {"name": service["name"], "labels": labels},
-				"spec": {
-					"ingressClassName": "${INGRESS_CLASS_NAME}",
-					"http": [to_crd_route(r, service.get("plugins", {}), backend) for r in service["routes"]],
-				},
+				"metadata": {"name": service["name"].removeprefix(f"{app}-"), "labels": labels},
+				"spec": {"ingressClassName": "${INGRESS_CLASS_NAME}", "http": rules},
 			}
 		)
 		upstreams.append(
 			to_crd_upstream(service, svc_name, labels, (ext_host[0], svc_port) if ext_host else None)
 		)
-	consumers = [to_crd_consumer(c, labels) for c in doc.get("consumers", [])]
+	consumers = [
+		to_crd_consumer(c, labels) for c in doc.get("consumers", []) if c["username"] not in SHARED_CONSUMERS
+	]
 
 	values = {**HELM_COMMON_VALUES, **values}
 	out_dir.mkdir(parents=True, exist_ok=True)
@@ -807,6 +849,8 @@ def write_helm_templates(
 	files = {"apisix-route.yaml": routes, "apisix-upstream.yaml": upstreams}
 	if consumers:
 		files["apisix-consumer.yaml"] = consumers
+	else:
+		(out_dir / "apisix-consumer.yaml").unlink(missing_ok=True)
 	for filename, resources in files.items():
 		body = "---\n".join(
 			yaml.safe_dump(r, sort_keys=False, default_flow_style=False, width=100) for r in resources

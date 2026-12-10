@@ -197,7 +197,7 @@ class TestAdminEndpoints(unittest.TestCase):
 		status, _body = call("/api/v1/admin/users/Administrator", "PATCH", {"enabled": False})
 		self.assertEqual(status, 404)
 
-	def test_no_delete_on_user(self):
+	def test_user_route_methods(self):
 		from oan_auth_service.tests.test_router import registered_routes
 
 		methods = {
@@ -206,7 +206,7 @@ class TestAdminEndpoints(unittest.TestCase):
 			if r["path"] == "/api/v1/admin/users/<user_id>"
 			for m in r["methods"]
 		}
-		self.assertEqual(methods, {"GET", "PATCH"})
+		self.assertEqual(methods, {"GET", "PATCH", "DELETE"})
 
 	def test_delete_sessions(self):
 		data = self._create(email=f"sess_{frappe.generate_hash(length=6)}@example.com")
@@ -457,3 +457,44 @@ class TestAdminEndpoints(unittest.TestCase):
 		names = {r["name"] for r in body["data"]}
 		self.assertIn("Notification Listed Role", names)
 		self.assertTrue(all(n.startswith("Notification") for n in names))
+
+	def test_custom_docperm_rule_allows_set_permissions_without_system_manager(self):
+		ensure_role("Notification Perm Admin")
+		ensure_role("Notification Perm Target")
+		rule = frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"parent": "Custom DocPerm",
+				"parenttype": "DocType",
+				"parentfield": "permissions",
+				"role": "Notification Perm Admin",
+				"read": 1,
+				"write": 1,
+				"create": 1,
+				"delete": 1,
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(
+			lambda: frappe.delete_doc("Custom DocPerm", rule.name, ignore_permissions=True, force=True)
+		)
+		self.addCleanup(self._reset_note_permissions)
+		non_sm = make_user("oan_perm_admin@example.com", "AdminPass123!", roles=["Notification Perm Admin"])
+		self.addCleanup(cleanup_user, non_sm)
+		frappe.set_user(non_sm)
+		with override_conf(service_prefix="Notification"):
+			status, body = call(
+				"/api/v1/admin/permissions",
+				"PUT",
+				{
+					"role": "Notification Perm Target",
+					"doctype": "Notification Log",
+					"permissions": {"read": True},
+				},
+			)
+			self.assertEqual(status, 200, body)
+			status, body = call(
+				"/api/v1/admin/permissions",
+				"DELETE",
+				{"role": "Notification Perm Target", "doctype": "Notification Log"},
+			)
+			self.assertEqual(status, 200, body)

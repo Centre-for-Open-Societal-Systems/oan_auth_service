@@ -40,6 +40,7 @@ is a distinct Authorization scheme rather than a patch to the exception handling
 """
 
 import hmac
+import logging
 import re
 
 import frappe
@@ -47,6 +48,7 @@ from frappe import _
 
 from oan_auth_service.api import iam_tokens, iam_users, tokens
 from oan_auth_service.api.jwt_keys import JWTKeyConfigurationError
+from oan_auth_service.api.operational_log import auth_failure
 from oan_auth_service.config import settings
 from oan_auth_service.setup.install import MUST_CHANGE_PASSWORD_FIELD
 
@@ -212,8 +214,12 @@ def _session_user() -> str | None:
 	return user if user and user != "Guest" else None
 
 
-def _bearer_token() -> str | None:
-	"""Return the token from the Authorization header, if it carries one."""
+def bearer_token() -> str | None:
+	"""Return the token from the Authorization header, if it carries one.
+
+	Public for apps that forward the caller's own token. A request can also be
+	authenticated by a cookie session, in which case this returns None.
+	"""
 	header = frappe.get_request_header("Authorization") or ""
 	parts = header.split(None, 1)
 
@@ -222,6 +228,8 @@ def _bearer_token() -> str | None:
 
 	return parts[1].strip() or None
 
+
+_bearer_token = bearer_token
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
@@ -330,7 +338,7 @@ def validate_jwt_request(request=None):
 	try:
 		_check_csrf(request, prefix)
 		_authenticate_token(token, config)
-	except (frappe.AuthenticationError, frappe.PermissionError, frappe.ServiceUnavailableError):
+	except frappe.AuthenticationError, frappe.PermissionError, frappe.ServiceUnavailableError:
 		frappe.local.response.pop("message", None)
 	finally:
 		frappe.flags.oan_quiet_reject = False
@@ -381,7 +389,7 @@ def _authenticate_token(token: str, config: dict) -> None:
 		frappe.local.response["message"] = _("Identity service unavailable")
 		raise frappe.ServiceUnavailableError
 	except tokens.TokenError as exc:
-		_reject(f"Invalid or expired token: {exc}")
+		_reject(f"Invalid or expired token ({exc})")
 
 	# IAM's `sub` is the identity provider's id; the local user is derived from it.
 	user = _provision_delegated_user(claims, service, token) if delegated else claims.get("sub")
@@ -451,7 +459,7 @@ def _provision_delegated_user(claims: dict, service, token: str) -> str:
 		created = not frappe.db.exists("User", user)
 		iam_users.resolve_user(claims, service)
 	except tokens.TokenError as exc:
-		_reject(f"Invalid or expired token: {exc}")
+		_reject(f"Invalid or expired token ({exc})")
 
 	changed = created
 	hooks_done_key = None
@@ -491,10 +499,10 @@ def _provision_delegated_user(claims: dict, service, token: str) -> str:
 def _full_principal(service, token: str) -> dict:
 	"""The principal with the person's details, asked of IAM and the provider.
 
-	The cache holds identity and roles only, so the hooks' input is fetched here,
-	once per token (the hooks' done-key), with IAM's logged-in-user claims (email,
-	names) added. Reuses the in-request principal if `get_principal` just fetched
-	it on this request, and this function's own answer if it already ran.
+	The hooks also need IAM's logged-in-user claims (email, names), so their input is
+	built here, once per token (the hooks' done-key). Reuses the in-request principal if
+	`get_principal` just fetched it on this request, and this function's own answer if it
+	already ran.
 	"""
 	with_details = getattr(frappe.local, "_iam_details_principal", None)
 	if with_details is not None and token in with_details:
@@ -511,7 +519,7 @@ def _full_principal(service, token: str) -> dict:
 		frappe.local.response["message"] = _("Identity service unavailable")
 		raise frappe.ServiceUnavailableError
 	except tokens.TokenError as exc:
-		_reject(f"Invalid or expired token: {exc}")
+		_reject(f"Invalid or expired token ({exc})")
 
 	if not hasattr(frappe.local, "_iam_details_principal"):
 		frappe.local._iam_details_principal = {}
@@ -571,13 +579,15 @@ def _verify_scope_still_held(user: str, claims: dict) -> None:
 def _reject(reason: str):
 	"""Fail authentication with a uniform response.
 
-	`reason` is for the server-side log. The client gets one undifferentiated
-	401 regardless: telling a caller whether their token was expired, forged or
-	revoked helps them work out which half of an attempt succeeded.
+	`reason` is for the server-side log (the `security.auth_failure` event). The client gets
+	one undifferentiated 401 regardless: telling a caller whether their token was expired,
+	forged or revoked helps them work out which half of an attempt succeeded.
+
+	It used to write an Error Log row per refusal, a database write any caller could trigger at
+	will; the event carries the same reason without it. On an exempt path a cookie that fails a
+	check is "no credentials", not an attack, so that is INFO.
 	"""
 	frappe.local.response["message"] = _("Authentication failed")
-	if frappe.flags.get("oan_quiet_reject"):
-		frappe.logger("oan_auth_service").info("rejected request (exempt path): %s", reason)
-	else:
-		frappe.log_error(title="oan_auth_service: rejected request", message=reason)
+	frappe.local.oan_error_code = "AUTHENTICATION_ERROR"
+	auth_failure(reason, logging.INFO if frappe.flags.get("oan_quiet_reject") else logging.WARNING)
 	raise frappe.AuthenticationError

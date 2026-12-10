@@ -130,6 +130,14 @@ def service_prefixes() -> tuple[str, ...]:
 	return tuple(dict.fromkeys(v.strip() for v in values if v and v.strip()))
 
 
+def service_modules() -> tuple[str, ...]:
+	"""Modules whose doctypes the admin API manages besides those named by a prefix (`OAN Admin Settings`)."""
+	rows = frappe.get_all(
+		"OAN Admin Settings Module", filters={"parenttype": "OAN Admin Settings"}, pluck="module"
+	)
+	return tuple(dict.fromkeys(rows))
+
+
 IAM_SERVICE_DOCTYPE = "OAN IAM Service"
 IAM_SERVICES_CACHE_KEY = "oan_auth:iam_services"
 # The row key reserved for this app's own username and password login.
@@ -145,6 +153,7 @@ _IAM_SERVICE_FIELDS = (
 	"issuer",
 	"client_id",
 	"application",
+	"admin_client_id",
 	"cookie_prefix",
 	"userinfo_url",
 	"jwks_url",

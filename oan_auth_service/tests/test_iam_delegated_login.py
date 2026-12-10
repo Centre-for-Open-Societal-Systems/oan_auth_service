@@ -214,7 +214,7 @@ class TestIAMDelegatedLogin(unittest.TestCase):
 				"/api/v1/auth/health", method=method, headers=headers or {}, environ_base=env
 			)
 			frappe.set_user("Guest")
-			frappe.local.session = frappe._dict({"user": "Guest"})
+			frappe.local.session = frappe._dict({"user": "Guest", "data": frappe._dict()})
 			frappe.local.form_dict = frappe._dict(form_dict or {})
 			validate_jwt_request(req)
 		return frappe.session.user
@@ -226,7 +226,7 @@ class TestIAMDelegatedLogin(unittest.TestCase):
 				"/api/v1/auth/health", method=method, headers={"Authorization": f"Bearer {token}"}
 			)
 			frappe.set_user("Guest")
-			frappe.local.session = frappe._dict({"user": "Guest"})
+			frappe.local.session = frappe._dict({"user": "Guest", "data": frappe._dict()})
 			validate_jwt_request(req)
 		return frappe.session.user
 
@@ -627,7 +627,14 @@ class TestIAMDelegatedLogin(unittest.TestCase):
 		_name, hook_user, principal, login_option = HOOK_CALLS[0]
 		self.assertEqual(hook_user, user)
 		self.assertEqual(login_option, STAFF)
-		self.assertEqual(principal, self.iam.principals[token][1])
+		# The token's claims are the base; IAM's answer only adds what the token lacks.
+		claims = iam_tokens.peek_claims(token)
+		self.assertEqual({k: principal[k] for k in claims}, claims)
+		iam_answer = self.iam.principals[token][1]
+		self.assertEqual(
+			{k: principal[k] for k in iam_answer if k not in claims},
+			{k: v for k, v in iam_answer.items() if k not in claims},
+		)
 
 		# A new token runs it again.
 		self._authenticate(self.iam.issue(sub), hooks=[self.HOOK])
