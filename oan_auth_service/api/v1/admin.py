@@ -231,6 +231,23 @@ def _in_scope(name: str) -> bool:
 	return settings.name_in_scope(name, _service_prefix())
 
 
+def _role_in_scope(name: str) -> bool:
+	"""A role is managed here when it carries the service prefix, or when it already exists on the service's Keycloak
+	client (someone added it there first, or it was created through `POST /roles`). Keycloak is asked only for a
+	name without the prefix. A reserved role never counts, whatever Keycloak holds."""
+	if _in_scope(name):
+		return True
+	return name not in _RESERVED_ROLES and name in keycloak_roles.client_role_names()
+
+
+def _keycloak_role_rows(**kwargs) -> list:
+	"""Existing, enabled Frappe roles whose name is a role of the service's Keycloak client, outside the prefix."""
+	names = keycloak_roles.client_role_names() - _RESERVED_ROLES
+	if not names:
+		return []
+	return frappe.get_all("Role", filters={"disabled": 0, "name": ["in", sorted(names)]}, **kwargs)
+
+
 # This app's own doctypes are never service doctypes, whatever the prefix: with
 # `service_prefix: "OAN"` they would match, and `OAN IAM Service` decides which
 # tokens are accepted and which roles they grant. Its rules stay System Manager only.
@@ -305,7 +322,7 @@ def _guard_role_change(user: str) -> None:
 def _validate_roles(roles: list[str]) -> list[str]:
 	"""Check every role exists and the caller may grant it."""
 	for r in roles:
-		if not _in_scope(r) or r in _AMBIENT_ROLES or not frappe.db.exists("Role", r):
+		if not _role_in_scope(r) or r in _AMBIENT_ROLES or not frappe.db.exists("Role", r):
 			frappe.throw(_("Role '{0}' cannot be assigned").format(r), frappe.ValidationError)
 		if r == "Administrator" and frappe.session.user != "Administrator":
 			frappe.throw(
@@ -696,6 +713,13 @@ def list_roles():
 		order_by="name asc",
 	)
 	roles = [r for r in roles if _in_scope(r.name) and r.name not in _AMBIENT_ROLES]
+	known = {r.name for r in roles}
+	roles += [
+		r
+		for r in _keycloak_role_rows(fields=["name", "desk_access"])
+		if r.name not in known and r.name not in _AMBIENT_ROLES
+	]
+	roles.sort(key=lambda r: r.name)
 	return success_response(data=roles)
 
 
@@ -758,7 +782,7 @@ def remove_role(user_id: str, role: str):
 	user = _resolve_target(user_id)
 	_guard_privileged(user)
 	_guard_role_change(user)
-	if not _in_scope(role):
+	if not _role_in_scope(role):
 		frappe.throw(_("Role '{0}' is not managed by this service.").format(role), frappe.PermissionError)
 
 	if role in tokens.resolve_roles(user):
@@ -786,7 +810,7 @@ _RESERVED_ROLES = frozenset((*_AMBIENT_ROLES, "Administrator", "System Manager")
 def _scoped_role(role: str) -> str:
 	"""Return `role` if it is a service role that exists, else raise."""
 	role = role.strip()
-	if role in _RESERVED_ROLES or not _in_scope(role) or not frappe.db.exists("Role", role):
+	if role in _RESERVED_ROLES or not _role_in_scope(role) or not frappe.db.exists("Role", role):
 		frappe.throw(_("Role '{0}' is not managed by this service.").format(role), frappe.PermissionError)
 	return role
 
@@ -809,7 +833,7 @@ def _service_roles() -> set[str]:
 		or_filters=_name_filters(prefix),
 		pluck="name",
 	)
-	return {r for r in roles if _in_scope(r)}
+	return {r for r in roles if _in_scope(r)} | {r.name for r in _keycloak_role_rows(fields=["name"])}
 
 
 def _service_doctypes() -> list[str]:
@@ -971,7 +995,7 @@ def _role_row(role: str) -> dict:
 	methods=("POST",),
 	status=201,
 	summary="Admin: create a role",
-	description="Create a role for this service. The name needs no service prefix, but a role outside the prefix is not listed or managed by the other admin endpoints. The role has no desk access and no permissions until you grant them.",
+	description="Create a role for this service. The name needs no service prefix; a role outside it is managed by the other role endpoints once it exists on the service's Keycloak client, which this call also creates it on. The role has no desk access and no permissions until you grant them.",
 )
 @validate_request(AdminCreateRoleSchema)
 @handle_api_errors
