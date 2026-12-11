@@ -112,12 +112,19 @@ def validate_date_string(v: str | None) -> str | None:
 
 
 def validate_email_string(v: str | None) -> str | None:
-	"""Validate that a string represents a valid email address format."""
+	"""Validate an email address and return it stripped and lowercased.
+
+	The domain is case-insensitive by DNS rules, and the local part is treated the same
+	way by every mail provider and by Frappe, which names a User `email.strip().lower()`.
+	Postgres compares names case-sensitively, so returning the address as typed would miss
+	the stored user.
+	"""
 	if v:
 		from frappe.utils import validate_email_address
 
 		if not validate_email_address(v):
 			raise ValueError("Email address is not in a valid format.")
+		v = v.strip().lower()
 	return v
 
 
@@ -203,6 +210,7 @@ def assemble_phone_number(phone: str | None, country_code: str | None = None) ->
 
 SafeDate = Annotated[str | None, BeforeValidator(validate_date_string)]
 SafeEmail = Annotated[str | None, BeforeValidator(validate_email_string)]
+RequiredEmail = Annotated[str, BeforeValidator(validate_email_string)]
 SafePhone = Annotated[str | None, BeforeValidator(validate_phone_string)]
 RequiredPhone = Annotated[str, BeforeValidator(validate_mobile)]
 
