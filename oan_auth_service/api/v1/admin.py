@@ -351,22 +351,6 @@ def _contacts_of(user: str) -> list[str]:
 	return frappe.get_all("Contact", filters={"user": user}, pluck="name")
 
 
-def _roles_by_user(users: list[str]) -> dict[str, list[str]]:
-	"""Granted roles of every user in `users`, from one query, in `tokens.resolve_roles` form."""
-	has_role = frappe.qb.DocType("Has Role")
-	rows = (
-		frappe.qb.from_(has_role)
-		.select(has_role.parent, has_role.role)
-		.where((has_role.parenttype == "User") & has_role.parent.isin(users or [""]))
-		.run()
-	)
-	out: dict[str, list[str]] = {u: [] for u in users}
-	for parent, role in rows:
-		if role not in _AMBIENT_ROLES:
-			out[parent].append(role)
-	return {u: sorted(set(r)) for u, r in out.items()}
-
-
 def _user_summary(row, roles: list[str] | None = None) -> dict:
 	"""The public shape of a user, from a User doc or a row carrying the same fields.
 
@@ -471,7 +455,20 @@ def list_users(
 		.run(as_dict=True)
 	)
 
-	roles = _roles_by_user([r.name for r in rows])
+	# Granted roles of every listed user from one query, in `tokens.resolve_roles` form.
+	names = [r.name for r in rows]
+	has_role = frappe.qb.DocType("Has Role")
+	granted = (
+		frappe.qb.from_(has_role)
+		.select(has_role.parent, has_role.role)
+		.where((has_role.parenttype == "User") & has_role.parent.isin(names or [""]))
+		.run()
+	)
+	roles: dict[str, set[str]] = {n: set() for n in names}
+	for parent, role in granted:
+		if role not in _AMBIENT_ROLES:
+			roles[parent].add(role)
+	roles = {n: sorted(r) for n, r in roles.items()}
 	return success_response(
 		data=[_user_summary(r, roles[r.name]) for r in rows], pagination=page_meta(total, page, page_size)
 	)
@@ -865,33 +862,6 @@ def list_permissions(role: str | None = None, doctype: str | None = None):
 	return success_response(data=rows)
 
 
-def _ensure_custom_docperm(doctype: str, role: str, permlevel: int = 0) -> None:
-	"""Create a Custom DocPerm row if missing, with ignore_permissions=True after @require_rule.
-
-	Mirrors `frappe.permissions.add_permission`, whose `.save()` cannot skip the doctype
-	permission check (System Manager only); diff against it when upgrading Frappe. Callers
-	must have scoped `doctype` and `role` with `_scoped_doctype` and `_scoped_role`.
-	"""
-	setup_custom_perms(doctype)
-	if frappe.db.exists(
-		"Custom DocPerm", {"parent": doctype, "role": role, "permlevel": permlevel, "if_owner": 0}
-	):
-		return
-	frappe.get_doc(
-		{
-			"doctype": "Custom DocPerm",
-			"__islocal": 1,
-			"parent": doctype,
-			"parenttype": "DocType",
-			"parentfield": "permissions",
-			"role": role,
-			"permlevel": permlevel,
-			"read": 1,
-		}
-	).insert(ignore_permissions=True)
-	validate_permissions_for_doctype(doctype)
-
-
 @route(
 	"/permissions",
 	methods=("PUT",),
@@ -907,7 +877,26 @@ def set_permissions(role: str, doctype: str, permissions: dict[str, bool], perml
 	if unknown := [p for p in permissions if p not in RIGHTS]:
 		frappe.throw(_("Unknown rights: {0}").format(", ".join(unknown)), frappe.ValidationError)
 
-	_ensure_custom_docperm(doctype, role, permlevel)
+	# Mirrors `frappe.permissions.add_permission`, whose `.save()` cannot skip the doctype
+	# permission check (System Manager only); diff against it when upgrading Frappe. `doctype`
+	# and `role` were scoped above, and @require_rule has already authorised the caller.
+	setup_custom_perms(doctype)
+	if not frappe.db.exists(
+		"Custom DocPerm", {"parent": doctype, "role": role, "permlevel": permlevel, "if_owner": 0}
+	):
+		frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"__islocal": 1,
+				"parent": doctype,
+				"parenttype": "DocType",
+				"parentfield": "permissions",
+				"role": role,
+				"permlevel": permlevel,
+				"read": 1,
+			}
+		).insert(ignore_permissions=True)
+		validate_permissions_for_doctype(doctype)
 	rules = frappe.db.count("Custom DocPerm", {"parent": doctype, "role": role, "permlevel": permlevel})
 	if rules > 1:
 		frappe.throw(
@@ -1090,13 +1079,6 @@ _USER_PERMISSION_FIELDS = [
 ]
 
 
-def _user_permissions(user: str) -> list[dict]:
-	rows = frappe.get_all(
-		"User Permission", filters={"user": user}, fields=_USER_PERMISSION_FIELDS, order_by="creation asc"
-	)
-	return [r for r in rows if _doctype_in_scope(r.allow)]
-
-
 @route(
 	"/users/<user_id>/user-permissions",
 	methods=("GET",),
@@ -1108,7 +1090,10 @@ def _user_permissions(user: str) -> list[dict]:
 @require_rule("User Permission", "read")
 def list_user_permissions(user_id: str):
 	user = _resolve_target(user_id)
-	return success_response(data=_user_permissions(user))
+	rows = frappe.get_all(
+		"User Permission", filters={"user": user}, fields=_USER_PERMISSION_FIELDS, order_by="creation asc"
+	)
+	return success_response(data=[r for r in rows if _doctype_in_scope(r.allow)])
 
 
 @route(

@@ -1,11 +1,4 @@
-"""A delegated user's picture, from the identity provider's `picture` claim onto `User.user_image`.
-
-eSignet sends the photo as base64 text, not a URL. The claim is the identity
-provider's data, but it is still untrusted bytes: it is decoded under a size
-cap, accepted only if its content is really a JPEG or PNG, and re-encoded so no
-metadata survives and a file Pillow cannot parse is refused. A URL is never
-fetched. The file is private, since it is a person's face.
-"""
+"""A delegated user's picture, from the identity provider's `picture` claim onto `User.user_image`."""
 
 import base64
 import hashlib

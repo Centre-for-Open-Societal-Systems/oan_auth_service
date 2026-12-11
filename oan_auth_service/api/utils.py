@@ -23,40 +23,21 @@ class _DummyException(Exception):
 
 
 class PasswordChangeRequired(frappe.AuthenticationError):
-	"""The credentials were right, but the password is a temporary one that must be replaced first.
-
-	Subclasses AuthenticationError so it fails closed anywhere a plain
-	authentication failure would, and answers 403 rather than 401 because the
-	caller did nothing wrong: a 401 reads to a client as an expired session and
-	sends the user to a global sign-out, when the right next screen is
-	"choose a new password".
-	"""
+	"""Right credentials, but the password is a temporary one that must be replaced first (403)."""
 
 	http_status_code = 403
 	error_code = "PASSWORD_CHANGE_REQUIRED"
 
 
 class UserNotActive(frappe.AuthenticationError):
-	"""The credentials were right, but the account is disabled (for example, its bank was suspended).
-
-	Raised only after the password has been verified, so it cannot be used to
-	find out which accounts exist: a wrong password or an unknown account still
-	gets the plain 401. It answers 403 for the same reason as PasswordChangeRequired:
-	the user can't fix this by signing in again, so a client must show the reason
-	and not treat it as an expired session.
-	"""
+	"""Right credentials, but the account is disabled (403). Raised only after the password is verified."""
 
 	http_status_code = 403
 	error_code = "USER_NOT_ACTIVE"
 
 
 class ResponseValidationError(Exception):
-	"""An endpoint returned data that does not match its declared `response_model`.
-
-	This is always a fault in this service, never caller error: the endpoint
-	promised a shape and did not produce it. It is therefore a 500, and the
-	offending field errors are logged rather than echoed to the caller.
-	"""
+	"""An endpoint returned data that does not match its `response_model`: a 500, our fault."""
 
 	http_status_code = 500
 
@@ -83,12 +64,7 @@ def validate_password_complexity(value: str) -> str:
 
 
 def validate_temporary_password(value: str) -> str:
-	"""Rule for a password an admin types for someone else: at least 8 characters, a letter and a digit.
-
-	Deliberately weaker than `validate_password_complexity`. It is handed from an
-	admin to a person by hand and lives for exactly one use, after which
-	`set_initial_password` demands the full rule of the password that replaces it.
-	"""
+	"""Rule for an admin-typed temporary password: 8+ characters, a letter and a digit."""
 	if len(value) < 8:
 		raise ValueError("Password must be at least 8 characters.")
 	if not any(c.isalpha() for c in value) or not any(c.isdigit() for c in value):
@@ -112,13 +88,7 @@ def validate_date_string(v: str | None) -> str | None:
 
 
 def validate_email_string(v: str | None) -> str | None:
-	"""Validate an email address and return it stripped and lowercased.
-
-	The domain is case-insensitive by DNS rules, and the local part is treated the same
-	way by every mail provider and by Frappe, which names a User `email.strip().lower()`.
-	Postgres compares names case-sensitively, so returning the address as typed would miss
-	the stored user.
-	"""
+	"""Validate an email address and return it stripped and lowercased."""
 	if v:
 		from frappe.utils import validate_email_address
 
@@ -138,12 +108,7 @@ _MOBILE_TYPES = {
 
 
 def validate_mobile(v: str | None) -> str:
-	"""Validate an international mobile number and return it in E.164.
-
-	`parse` with no default region rejects anything without a leading `+` and a
-	known country code. `number_type` returns UNKNOWN for any number that is not
-	valid, so the mobile check also covers `is_valid_number`.
-	"""
+	"""Validate an international mobile number and return it in E.164."""
 	raw = str(v or "").strip()
 	try:
 		parsed = phonenumbers.parse(raw, None)
@@ -184,20 +149,7 @@ def split_phone_number(
 
 
 def assemble_phone_number(phone: str | None, country_code: str | None = None) -> str | None:
-	"""Join a split country code and national number into one `+<cc><national>` string.
-
-	The two input shapes never mix:
-	- `country_code` given: `phone` is always the national number. It is never
-	  inspected for an embedded country code, so a national number that happens
-	  to start with the same digits (e.g. Indian `91…` with `+91`) is kept whole.
-	  A leading trunk `0` is left in place: libphonenumber, via `validate_mobile`,
-	  drops it where it is a trunk prefix (`+2510911…` → `+251911…`) and keeps it
-	  where it belongs to the number (Italian `+3906…`).
-	- `country_code` absent: `phone` must already be in international form and
-	  is returned unchanged.
-
-	No validity check here; callers run `validate_mobile` on the result.
-	"""
+	"""Join a split country code and national number into `+<cc><national>`; no validity check."""
 	if not phone or not str(phone).strip():
 		return None
 	raw_phone = str(phone).strip()
@@ -236,32 +188,13 @@ def incr_counter(key: str, window: int) -> int:
 
 
 def check_rate_limit(key: str, limit: int, window: int):
-	"""Allow `limit` calls per `window` seconds for `key`, then answer 429.
-
-	The counter is a plain Redis integer under Frappe's site-prefixed key. It is read and
-	written through the same key (an earlier version read through `get_value` and wrote
-	through a raw pipeline under the bare key, so the count it read was always 0 and nothing
-	was ever limited). INCR is atomic, so concurrent callers cannot both slip under the
-	limit, and a counter that somehow has no expiry gets one rather than blocking forever.
-
-	:param key: unique identifier per caller and endpoint
-	:param limit: max calls allowed in window
-	:param window: seconds
-	"""
+	"""Allow `limit` calls per `window` seconds for `key`, then answer 429."""
 	if incr_counter(key, window) > limit:
 		raise frappe.TooManyRequestsError(_("Rate limit exceeded. Try again later."))
 
 
 def rate_limit_per_user(limit: int, window: int, name: str | None = None):
-	"""Rate limit an authenticated endpoint per session user.
-
-	Frappe's own `rate_limit` keys on IP or a request field and cannot see the
-	JWT user. Apps depending on this service can import this for their own
-	endpoints. Place it under `@handle_api_errors` so the 429 is enveloped.
-
-	:param name: bucket name; defaults to the function's module and name, so
-	    two endpoints never share a budget unless they pass the same name
-	"""
+	"""Rate limit an authenticated endpoint per session user. Place it under `@handle_api_errors`."""
 
 	def decorator(fn):
 		bucket = name or f"{fn.__module__}.{fn.__qualname__}"
@@ -282,24 +215,7 @@ def rate_limit_per_user(limit: int, window: int, name: str | None = None):
 
 
 def validate_request(schema: type[BaseModel], exclude_unset: bool = False):
-	"""Decorator to validate API inputs using a Pydantic schema.
-
-	`cmd` is dropped before validation: Frappe's RPC path (`/api/method/...`) adds it
-	to the form dict, and it would otherwise trip schemas that forbid extra fields.
-
-	`exclude_unset=True` is for PATCH endpoints. The handler receives only the fields
-	the client actually sent; without it, every omitted optional field would arrive as
-	None and read as "set to null".
-
-	Schema failures are reported as **400 with code VALIDATION_ERROR**, not 422.
-	Both are defensible and much of the ecosystem (FastAPI among them) picks 422;
-	400 is chosen here and held deliberately, because it is what this service has
-	always returned and `_ERROR_CODES` already keys VALIDATION_ERROR off it, so a
-	change would break every client branching on the pair. The rule is: one code
-	for "your input was rejected", set in exactly two places — here and the
-	`PydanticValidationError` branch of `handle_api_errors`. Change both or
-	neither.
-	"""
+	"""Validate request inputs against a pydantic schema; failures answer 400 `VALIDATION_ERROR`."""
 
 	def decorator(func):
 		@wraps(func)
@@ -340,44 +256,6 @@ def validate_request(schema: type[BaseModel], exclude_unset: bool = False):
 	return decorator
 
 
-def _apply_response_model(endpoint: str, adapter: TypeAdapter, res):
-	"""Validate and filter an endpoint's payload against its declared response model.
-
-	Returns the payload re-serialised through the model, so fields the model does
-	not declare are dropped. On this service that filtering is the point as much
-	as the validation is: a password hash, a reset key or an internal user id
-	added to a return dict cannot leak through an endpoint that declares its
-	shape.
-	"""
-	envelope_key = None
-	payload = res
-
-	if isinstance(res, dict):
-		if res.get("status") == "error":
-			# Error envelopes are shaped by `error_response`, not by the model.
-			return res
-		if "data" in res:
-			envelope_key = "data"
-			payload = res["data"]
-
-	if payload is None:
-		return res
-
-	try:
-		validated = adapter.validate_python(payload)
-	except PydanticValidationError as e:
-		raise ResponseValidationError(endpoint, e.errors()) from e
-
-	dumped = adapter.dump_python(validated, mode="json")
-
-	if envelope_key is None:
-		return dumped
-
-	out = dict(res)
-	out[envelope_key] = dumped
-	return out
-
-
 def api_doc(
 	summary: str | None = None,
 	description: str | None = None,
@@ -385,23 +263,7 @@ def api_doc(
 	response_model: Any = None,
 	deprecated: bool = False,
 ):
-	"""Attach OpenAPI metadata to an endpoint, and enforce `response_model` if given.
-
-	`response_model` is not documentation-only. If the endpoint returns data that
-	does not match it, the call fails with a 500 rather than serving a payload of
-	the wrong shape — the caller is better served by a clear server error than by
-	data it cannot rely on. Any pydantic-compatible type works, including
-	`list[Model]` and `Model | None`.
-
-	Place this decorator *below* `@handle_api_errors` in the stack so the raised
-	`ResponseValidationError` is caught, logged and enveloped:
-
-	    @route("/my-endpoint")
-	    @validate_request(MySchema)
-	    @handle_api_errors
-	    @api_doc(summary="...", response_model=MyResponse)
-	    def my_endpoint(...): ...
-	"""
+	"""Attach OpenAPI metadata to an endpoint and enforce `response_model`. Place it below `@handle_api_errors`."""
 	adapter = TypeAdapter(response_model) if response_model is not None else None
 
 	def decorator(func):
@@ -410,7 +272,25 @@ def api_doc(
 			res = func(*args, **kwargs)
 			if adapter is None:
 				return res
-			return _apply_response_model(func.__name__, adapter, res)
+
+			# The payload is re-serialised through the model, so a field it does not declare is
+			# dropped: a password hash, a reset key or an internal user id added to a return
+			# dict cannot leak through an endpoint that declares its shape.
+			if isinstance(res, dict) and res.get("status") == "error":
+				# Error envelopes are shaped by `error_response`, not by the model.
+				return res
+			enveloped = isinstance(res, dict) and "data" in res
+			payload = res["data"] if enveloped else res
+			if payload is None:
+				return res
+
+			try:
+				validated = adapter.validate_python(payload)
+			except PydanticValidationError as e:
+				raise ResponseValidationError(func.__name__, e.errors()) from e
+
+			dumped = adapter.dump_python(validated, mode="json")
+			return {**res, "data": dumped} if enveloped else dumped
 
 		wrapper._api_doc = {
 			"summary": summary,
@@ -446,16 +326,7 @@ _STANDARD_PERMISSIONS_ONLY = frozenset({"DocType", "DocField", "DocPerm", "Custo
 
 
 def require_rule(doctype: str, ptype: str):
-	"""Reject the call unless a role the caller holds grants `ptype` on `doctype` outright.
-
-	Stricter than `require_permission`: rules limited to the owner (`if_owner`) or to a permission
-	level do not count. Frappe lets every user read the `User` doctype under such a rule, and a
-	doctype-level check would let them through.
-
-	Frappe never applies custom rules to `DocType`, `DocField`, `DocPerm` and `Custom DocPerm`
-	(`Meta.set_custom_permissions` skips them), so for those the `Custom DocPerm` rows count in
-	addition to the standard rules.
-	"""
+	"""Reject the call unless a role the caller holds grants `ptype` on `doctype` outright (no owner/permlevel rules)."""
 
 	def decorator(fn):
 		@wraps(fn)
@@ -643,40 +514,6 @@ def extract_message_from_str(val: str | None) -> str | None:
 	return val
 
 
-def get_error_message(e: Exception, default_msg: str = "Validation Error") -> str:
-	"""Retrieve clean error message from exception or frappe.local.message_log."""
-	error_msg = ""
-	if hasattr(e, "args") and e.args:
-		first_arg = e.args[0]
-		if isinstance(first_arg, dict):
-			error_msg = first_arg.get("message") or str(first_arg)
-		elif isinstance(first_arg, str):
-			error_msg = extract_message_from_str(first_arg)
-		else:
-			error_msg = str(first_arg)
-	else:
-		error_msg = str(e)
-
-	error_msg = extract_message_from_str(error_msg)
-
-	messages = getattr(frappe.local, "message_log", [])
-	if messages:
-		parsed_msgs = []
-		for m in messages:
-			if isinstance(m, dict):
-				msg_str = m.get("message") or str(m)
-			elif isinstance(m, str):
-				msg_str = extract_message_from_str(m)
-			else:
-				msg_str = str(m)
-			if msg_str:
-				parsed_msgs.append(msg_str)
-		if parsed_msgs:
-			return " | ".join(parsed_msgs)
-
-	return error_msg or default_msg
-
-
 # ---------------------------------------------------------------------------
 # Pagination
 # ---------------------------------------------------------------------------
@@ -716,23 +553,6 @@ def success_response(data=None, message="Success", meta=None, pagination=None) -
 	}
 
 
-def _envelope_success(data=None, message="Success", meta=None, pagination=None) -> dict:
-	"""Format standardized JSON success envelope with request_id."""
-	clean_message = extract_message_from_str(message) if isinstance(message, str) else str(message)
-	res = {
-		"status": "success",
-		"message": clean_message,
-		"data": data,
-		"meta": meta or {},
-	}
-	req_id = getattr(frappe.local, "request_id", None)
-	if req_id:
-		res["request_id"] = req_id
-	if pagination:
-		res["pagination"] = pagination
-	return res
-
-
 def error_response(
 	message: str,
 	code: str = "GENERIC_ERROR",
@@ -740,11 +560,7 @@ def error_response(
 	meta: dict | None = None,
 	field_codes: dict | None = None,
 ) -> dict:
-	"""Format standardized JSON error envelope with request_id and metadata.
-
-	`field_codes` is for validation failures: the same fields as `details`, each as
-	`{"code": ..., **limits}`, so a client can show its own translation of the rule.
-	It is left out of every other error."""
+	"""Format the JSON error envelope, with request_id, metadata and per-field `field_codes` on validation failures."""
 	clean_message = extract_message_from_str(message) if isinstance(message, str) else str(message)
 	res = {
 		"status": "error",
@@ -838,43 +654,8 @@ _DEFAULT_MESSAGES = {
 }
 
 
-def _http_status_for(e: Exception) -> int:
-	"""Resolve the HTTP status for an exception the way Frappe itself does."""
-	status = getattr(e, "http_status_code", None)
-
-	if status is None:
-		# The `validate_*_string` helpers raise plain ValueError so they can double as
-		# pydantic BeforeValidators; those are caller input errors, not server faults.
-		return 400 if isinstance(e, ValueError) else 500
-
-	# Frappe maps ValidationError to 417 Expectation Failed, which is not what the
-	# status means and not what consumers of this envelope have ever received.
-	return 400 if status == 417 else status
-
-
-def _rollback():
-	"""Discard partial writes made before an error.
-
-	`handle_api_errors` returns an envelope instead of letting the exception
-	escape, so Frappe never sees a failure and commits the request transaction
-	as usual. Without this, a throw partway through a multi-write endpoint
-	leaves the earlier writes behind. Call it *before* `frappe.log_error`, whose
-	own insert would otherwise be rolled back along with everything else.
-	"""
-	try:
-		frappe.db.rollback()
-	except Exception:
-		frappe.logger().debug("Rollback failed or no active transaction")
-
-
 def handle_api_errors(func):
-	"""Decorator to wrap API methods with standardized error handling and JSON envelopes.
-
-	An exception picks its own response the way Frappe's does: `http_status_code` sets
-	the status, `error_code` names the failure for clients that branch on it, and an
-	optional `details` dict ({field: message}) is returned in the envelope so a client
-	can show each message under its input. A returned `Response` is passed through
-	untouched."""
+	"""Wrap an endpoint's result or exception in the standard JSON envelope. See docs/ARCHITECTURE.md, Request pipeline."""
 
 	@wraps(func)
 	def wrapper(*args, **kwargs):
@@ -901,12 +682,38 @@ def handle_api_errors(func):
 				pagination = res.get("pagination")
 				meta = res.get("meta")
 
-			resolved_meta = _resolve_version_meta(func, meta)
-			return _envelope_success(data=data, message=message, pagination=pagination, meta=resolved_meta)
+			envelope = {
+				"status": "success",
+				"message": extract_message_from_str(message) if isinstance(message, str) else str(message),
+				"data": data,
+				"meta": _resolve_version_meta(func, meta) or {},
+			}
+			request_id = getattr(frappe.local, "request_id", None)
+			if request_id:
+				envelope["request_id"] = request_id
+			if pagination:
+				envelope["pagination"] = pagination
+			return envelope
 
 		except Exception as e:
-			_rollback()
-			status = _http_status_for(e)
+			# An envelope is returned instead of letting the exception escape, so Frappe would
+			# commit the request transaction as usual and leave the earlier writes of a
+			# multi-write endpoint behind. Roll back before `frappe.log_error`, whose own
+			# insert would otherwise be discarded with everything else.
+			try:
+				frappe.db.rollback()
+			except Exception:
+				frappe.logger().debug("Rollback failed or no active transaction")
+
+			status = getattr(e, "http_status_code", None)
+			if status is None:
+				# The `validate_*_string` helpers raise plain ValueError so they can double as
+				# pydantic BeforeValidators; those are caller input errors, not server faults.
+				status = 400 if isinstance(e, ValueError) else 500
+			elif status == 417:
+				# Frappe maps ValidationError to 417 Expectation Failed, which is not what the
+				# status means and not what consumers of this envelope have ever received.
+				status = 400
 			# An exception that names its own code is written for the caller, so its message
 			# is safe to show even on a 5xx (a missing signing key, say).
 			own_code = getattr(e, "error_code", None)
@@ -941,9 +748,23 @@ def handle_api_errors(func):
 				# A 5xx message can carry internals (SQL, paths), so it is never echoed.
 				message = _("An unexpected error occurred")
 			else:
-				message = get_error_message(
-					e, _(_DEFAULT_MESSAGES.get(status, "Request could not be processed"))
-				)
+				# The message log holds what Frappe's own `throw` calls recorded; it wins over the
+				# exception text.
+				logged = [
+					extract_message_from_str(m)
+					if isinstance(m, str)
+					else (m.get("message") or str(m) if isinstance(m, dict) else str(m))
+					for m in getattr(frappe.local, "message_log", [])
+				]
+				if logged:
+					message = " | ".join(filter(None, logged))
+				else:
+					first = e.args[0] if e.args else str(e)
+					if isinstance(first, dict):
+						first = first.get("message") or str(first)
+					message = extract_message_from_str(str(first)) or _(
+						_DEFAULT_MESSAGES.get(status, "Request could not be processed")
+					)
 				details = getattr(e, "details", None)
 
 			# A refused credential is logged where it is decided; the middleware records the

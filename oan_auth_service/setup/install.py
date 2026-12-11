@@ -1,16 +1,6 @@
-"""Schema this app adds to doctypes it does not own.
+"""Schema this app adds to doctypes it does not own, run from both a patch and `after_install`.
 
-Deliberately called from two places. `bench install-app` marks every patch in
-patches.txt as already applied *without running it*
-(frappe/installer.py:357-358) and only then fires `after_install`
-(installer.py:360-361). A patch on its own would therefore add this field to
-existing sites and silently skip every new one — including the site CI builds
-from scratch on each run, where the field's absence would surface as failing
-login tests rather than as a missing migration.
-
-So: the patch covers sites that already have the app, `after_install` covers
-fresh sites, and both call the same function. `create_custom_field` no-ops when
-the field is already there (custom_field.py:305), so running both is harmless.
+See docs/ARCHITECTURE.md, Fields added to `User`.
 """
 
 import frappe
@@ -82,33 +72,7 @@ def index_user_full_name():
 
 
 def create_login_email_field():
-	"""Add `User.oan_login_email` — the real address an account signs in with.
-
-	`User.name` is a synthetic, opaque id (see `api/v1/auth.py::register_user`),
-	so the address a person actually types at login cannot be the primary key.
-	Keeping it out of the key is the point: `name` propagates into `owner` and
-	`modified_by` on every row the user ever touches, and Frappe's only built-in
-	way to change it is `rename_doc`, whose `after_rename` (user/user.py:675)
-	walks every table in the site and rewrites both columns. With the address in
-	its own field, changing it is a one-row UPDATE and the key never moves.
-
-	It cannot live in `User.email` either: `User.validate()` reassigns
-	`self.email = self.name` on every save (user/user.py:222), so a real address
-	stored there survives only until the next save of the doc and then silently
-	reverts to the synthetic hash.
-
-	It is not stored in `Contact Email` because that is a child table with no
-	unique constraint and no index — uniqueness would be enforced only by an
-	application-level check that a concurrent registration can race, and every
-	login would pay a join. `Contact Email` is still written as contact data; it
-	is simply never consulted by the login resolver.
-
-	Frappe's own tracker issue #26189 ("Move away from using email ID as
-	username") describes upstream moving to exactly this shape: an opaque id for
-	the key, with mail-sending code reading an address field off the user. That
-	issue is open and labelled a breaking change, so this app provides the field
-	itself rather than waiting for it.
-	"""
+	"""Add `User.oan_login_email`, the real address an account signs in with."""
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 
 	create_custom_field(
@@ -138,18 +102,7 @@ def create_login_email_field():
 
 
 def create_must_change_password_field():
-	"""Add `User.oan_must_change_password` — set while an account holds a temporary password.
-
-	A temporary password is one somebody other than the account holder chose, so
-	whoever chose it knows it. The flag is what makes that harmless: while it is
-	set, login refuses to mint tokens, refresh refuses to rotate them, and the
-	request middleware refuses the ones already issued. Only
-	`set_initial_password` clears it, and only by replacing the password.
-
-	Read-only because nothing a form or a client sends should be able to clear it.
-	Writers go through `issue_temporary_password` and `set_initial_password` in
-	`api/v1/auth.py`, which also revoke the refresh tokens the old password issued.
-	"""
+	"""Add `User.oan_must_change_password`, set while an account holds a temporary password."""
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 
 	create_custom_field(
@@ -174,15 +127,7 @@ def create_must_change_password_field():
 
 
 def create_da_registry_id_field():
-	"""Add `User.da_registry_id` — the DA-ID the DA Registry issued for this person.
-
-	IAM login (`api/iam_users.py`) fills it from the principal's `da_id`, so the field
-	belongs to this app rather than to the apps that read it. Consuming apps such as
-	da_services use it to bind a User to their DA record and limit a DA to their own data.
-
-	Unique so one DA-ID can only belong to one User; MariaDB allows any number of NULLs
-	under a unique index, so non-DA accounts simply leave it unset.
-	"""
+	"""Add `User.da_registry_id`, the DA-ID the DA Registry issued for this person. Unique."""
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 
 	create_custom_field(

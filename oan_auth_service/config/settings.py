@@ -1,25 +1,4 @@
-"""Tunable lifetimes and identifiers, resolved from site_config.json.
-
-Exposed as functions rather than module constants on purpose: site_config is
-re-read at runtime, and a constant bound at import time would pin whatever the
-value happened to be when the worker booted. A TTL you cannot change without a
-process restart is a TTL nobody changes during an incident.
-
-Configuration (site_config.json), all optional:
-
-    "jwt_access_token_ttl": 900,
-    "jwt_refresh_token_ttl": 2592000,
-    "jwt_refresh_token_ttl_remember_me": 7776000,
-    "jwt_issuer": "oan-auth",
-    "password_reset_otp_ttl": 600,
-    "password_reset_otp_length": 6,
-    "password_reset_otp_max_attempts": 5,
-    "jwt_self_registerable_roles": []
-
-Login delegated to the OpenG2P IAM service is not configured here: each login
-option is a row of the `OAN IAM Service` DocType, read through `iam_services()`
-below. See api/iam_tokens.py and api/iam_users.py.
-"""
+"""Tunable lifetimes and identifiers, read from site_config.json at call time. See docs/ARCHITECTURE.md, Configuration."""
 
 import frappe
 
@@ -92,12 +71,7 @@ def password_reset_otp_max_issued_per_day() -> int:
 
 
 def issuer() -> str:
-	"""The `iss` claim, and the value verification demands.
-
-	Defaults to the site name, which makes tokens from a staging site fail
-	closed against production rather than being silently accepted — the two
-	share code and could otherwise share a secret by deployment accident.
-	"""
+	"""The `iss` claim, and the value verification demands. Defaults to the site name."""
 	return frappe.conf.get("jwt_issuer") or frappe.local.site
 
 
@@ -117,12 +91,7 @@ def name_in_scope(name: str, prefixes: tuple[str, ...]) -> bool:
 
 
 def service_prefixes() -> tuple[str, ...]:
-	"""Bare name prefixes of the roles and doctypes this deployment's services own, e.g. `("A2C",)`.
-
-	The admin endpoints expose only roles, doctypes and users matching one. A
-	consuming app declares its prefix with the `oan_service_prefix` hook; the
-	`service_prefix` site config key (a string or list) takes precedence.
-	"""
+	"""Bare name prefixes of the roles and doctypes this deployment's services own, e.g. `("A2C",)`."""
 	configured = frappe.conf.get("service_prefix")
 	if isinstance(configured, str):
 		configured = [configured]
@@ -162,52 +131,40 @@ _IAM_SERVICE_FIELDS = (
 
 
 def iam_services() -> list[frappe._dict]:
-	"""Enabled login options (`OAN IAM Service` rows) in `sort_order`.
-
-	Cached until a row changes (the DocType clears the cache on save and
-	delete), so token validation costs no query per request. Each entry carries
-	its `default_roles` as a plain list.
-	"""
+	"""Enabled login options (`OAN IAM Service` rows) in `sort_order`, cached until a row changes."""
 	services = frappe.cache.get_value(IAM_SERVICES_CACHE_KEY)
 	if services is None:
-		services = _load_iam_services()
+		# Not bank-scoped or otherwise permission-filtered: this is server-side
+		# configuration, read on behalf of every request, guests included.
+		rows = frappe.get_all(
+			IAM_SERVICE_DOCTYPE,
+			filters={"enabled": 1},
+			fields=list(_IAM_SERVICE_FIELDS),
+			order_by="sort_order asc, name asc",
+		)
+		roles: dict[str, list[str]] = {}
+		if rows:
+			for d in frappe.get_all(
+				"OAN IAM Service Role",
+				filters={"parenttype": IAM_SERVICE_DOCTYPE, "parent": ("in", [r.key for r in rows])},
+				fields=["parent", "role"],
+				order_by="idx asc",
+			):
+				roles.setdefault(d.parent, []).append(d.role)
+
+		services = [
+			{
+				**{f: r.get(f) for f in _IAM_SERVICE_FIELDS},
+				"base_url": (r.base_url or "").rstrip("/"),
+				"cookie_prefix": r.cookie_prefix or "",
+				"userinfo_url": r.userinfo_url or "",
+				"jwks_url": r.jwks_url or "",
+				"default_roles": roles.get(r.key, []),
+			}
+			for r in rows
+		]
 		frappe.cache.set_value(IAM_SERVICES_CACHE_KEY, services)
 	return [frappe._dict(s) for s in services]
-
-
-def _load_iam_services() -> list[dict]:
-	# Not bank-scoped or otherwise permission-filtered: this is server-side
-	# configuration, read on behalf of every request, guests included.
-	rows = frappe.get_all(
-		IAM_SERVICE_DOCTYPE,
-		filters={"enabled": 1},
-		fields=list(_IAM_SERVICE_FIELDS),
-		order_by="sort_order asc, name asc",
-	)
-	if not rows:
-		return []
-
-	names = [r.key for r in rows]
-	roles: dict[str, list[str]] = {}
-	for d in frappe.get_all(
-		"OAN IAM Service Role",
-		filters={"parenttype": IAM_SERVICE_DOCTYPE, "parent": ("in", names)},
-		fields=["parent", "role"],
-		order_by="idx asc",
-	):
-		roles.setdefault(d.parent, []).append(d.role)
-
-	return [
-		{
-			**{f: r.get(f) for f in _IAM_SERVICE_FIELDS},
-			"base_url": (r.base_url or "").rstrip("/"),
-			"cookie_prefix": r.cookie_prefix or "",
-			"userinfo_url": r.userinfo_url or "",
-			"jwks_url": r.jwks_url or "",
-			"default_roles": roles.get(r.key, []),
-		}
-		for r in rows
-	]
 
 
 def clear_iam_services_cache() -> None:

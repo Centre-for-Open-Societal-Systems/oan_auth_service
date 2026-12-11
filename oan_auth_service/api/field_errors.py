@@ -1,39 +1,6 @@
-"""Field-specific wording for request-schema errors.
+"""Field-specific wording for request-schema errors, rewritten from pydantic's error `type` and `ctx`.
 
-Pydantic's own messages ("Field required", "String should have at most 140 characters")
-do not say which field they are about, and the API hands them to clients as the value of
-`details[<field>]`. `validation_details` rewrites each so it names its field and the rule
-it broke, with the limit when there is one: "Full name must not exceed 140 characters."
-
-Pydantic v2 has no per-field message override, so this catches the `ValidationError` and
-rewrites each error by its `type` and `ctx`, never by the English `msg`. The templates in
-`_MESSAGES` are keyed by pydantic's error type and use its `ctx` names as placeholders, so
-a new rule is one line.
-
-The name of a field in a message comes from the schema: put a `title` on the field,
-`usr: str = Field(min_length=1, title=N_("Email or username"))`, and that is its label.
-Without a `title`, the field name is spelled out ("phone_number" -> "Phone number"). The
-label lives next to the field it describes, and a title on one schema's `name` does not
-rename another's. `N_` marks the title for Frappe's translation extractor.
-
-Only pydantic's built-in messages are rewritten, and only when the numbers they quote are
-still on the error. A message a validator wrote in plain words is shown as written, minus
-pydantic's "Value error, " prefix. An error that was already rewritten (the apps that
-build on this one do the same for their own schemas) carries a `label` and passes through
-unchanged, so applying this twice is harmless.
-
-Clients that translate on their own side read `validation_codes` instead: the same
-fields, each as `{"code": <pydantic error type>, **limits}`, e.g.
-`{"code": "string_too_long", "max_length": 140}`. The text stays as the fallback.
-
-Translation: the templates and titles are marked with `N_` so Frappe's extractor finds
-them, and translated with `_()` when a message is built. A label is translated as a whole
-phrase, never word by word, so a translator supplies "Full name" once. A label spelled out
-from a field name is not in the catalogue until someone adds it; give the field a `title`
-to have it extracted. Frappe has no plural forms, so the one-character wording is a
-separate string.
-
-Which fields fail and the 400 code are not decided here; only the text is.
+See docs/ARCHITECTURE.md, Validation messages.
 """
 
 from typing import Any, get_args
@@ -130,32 +97,21 @@ def _nested_model(annotation: Any) -> type[BaseModel] | None:
 	return None
 
 
-def _field_info(model: type[BaseModel], name: str):
-	"""A model's field by the name it appears under in an error location."""
-	fields = model.model_fields
-	if name in fields:
-		return fields[name]
-	for info in fields.values():
-		if name in (info.alias, info.validation_alias):
-			return info
-	return None
-
-
-def declared_title(schema: type[BaseModel] | None, loc: tuple) -> str | None:
-	"""The `title` set on the field `loc` points at, following nested models; else None."""
+def field_label(loc: tuple, schema: type[BaseModel] | None = None) -> str:
+	"""The field's `title` in `schema`, else `phone_number` -> "Phone number"."""
+	# The `title` set on the field `loc` points at, following nested models.
 	model, title = schema, None
 	for part in loc:
 		if not isinstance(part, str):
 			continue  # a list index
-		info = _field_info(model, part) if model else None
+		info = None
+		if model:
+			# A field is found by the name it appears under in an error location.
+			info = model.model_fields.get(part) or next(
+				(i for i in model.model_fields.values() if part in (i.alias, i.validation_alias)), None
+			)
 		title = info.title if info else None
 		model = _nested_model(info.annotation) if info else None
-	return title
-
-
-def field_label(loc: tuple, schema: type[BaseModel] | None = None) -> str:
-	"""The field's `title` in `schema`, else `phone_number` -> "Phone number"."""
-	title = declared_title(schema, loc)
 	if title:
 		return _(title)
 	names = [part for part in loc if isinstance(part, str)]
@@ -173,10 +129,6 @@ def _kind(error: dict) -> str:
 	return kind
 
 
-def _number(value: Any) -> str:
-	return f"{value:g}" if isinstance(value, float) else str(value)
-
-
 def friendly_message(error: dict, schema: type[BaseModel] | None = None) -> str:
 	"""The field-specific message for one pydantic error dict."""
 	ctx = error.get("ctx") or {}
@@ -192,7 +144,11 @@ def friendly_message(error: dict, schema: type[BaseModel] | None = None) -> str:
 		template = _SINGULAR[kind][1]
 
 	if template:
-		params = {key: _number(ctx[key]) for key in _PARAMS if key in ctx}
+		params = {
+			key: f"{ctx[key]:g}" if isinstance(ctx[key], float) else str(ctx[key])
+			for key in _PARAMS
+			if key in ctx
+		}
 		try:
 			return _(template).format(label=field_label(tuple(error["loc"]), schema), **params)
 		except KeyError:

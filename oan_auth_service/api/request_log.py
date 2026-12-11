@@ -1,35 +1,6 @@
 """The correlation id, and one `http.request` log line per request, for every OAN app on the site.
 
-Two Frappe hooks (see hooks.py):
-
-`begin` is a `before_request` hook. Frappe runs those before the auth hooks, so a request the auth
-layer refuses still has a correlation id and a start time. The id is Frappe's monitor trace id when
-`monitor: 1` is set, otherwise a plain inbound `X-Request-Id`, otherwise a new UUID (see
-`operational_log.ensure_correlation_id`). The envelope helpers in `utils.py` read the same
-`frappe.local.request_id`, so it is the `request_id` in the response body and the `X-Request-Id`
-response header.
-
-`end` is an `after_request` hook. Frappe runs those in a `finally`, so it sees every outcome:
-handled envelopes, auth refusals and the framework's own error pages. It sets the header, and
-writes one `http.request` line with the level from the status.
-
-It records only what the request and response themselves say. Events that need a reason are
-emitted where they are decided: `security.auth_failure` by `middleware._reject` and
-`handle_api_errors`, and the error `code` by `error_response` (on `frappe.local.oan_error_code`).
-
-Frappe starts the session (`HTTPRequest()`) before it runs `before_request` hooks, and maintenance
-mode stops a request before them too. A CSRF or session failure, or a site in maintenance,
-therefore never reaches `begin`. `end` still runs for it and gives it an id there, and logs it
-without a duration (nothing started the clock).
-
-Logged: method, scrubbed path, status, duration, sizes, the masked user and client address, a
-trimmed user agent, the *names* of the parameters and body fields, and the error `code`. Never
-logged: any request or response body, any header value other than the user agent, any query or
-form value, the response `message` (an error message can echo what the caller sent), or a
-credential.
-
-`oan_slow_request_ms` in site config (default 2000) is the duration above which a request is
-logged as slow, at WARNING.
+See docs/ARCHITECTURE.md, Request logging.
 """
 
 import logging

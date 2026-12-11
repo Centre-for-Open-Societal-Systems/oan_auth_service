@@ -1,28 +1,4 @@
-"""Expose plain Python functions as REST routes on Frappe's own URL map.
-
-Frappe does nearly all of this already, so this module only fills the gaps it
-leaves. `frappe/api/__init__.py` matches the request against `API_URL_MAP` and
-calls `endpoint(**path_args)`; `frappe/app.py::process_response` adds CORS,
-Cache-Control, request-id and any headers left in `frappe.local.response_headers`;
-`frappe/app.py::handle_exception` maps a raised exception's `http_status_code`
-onto the response. None of that is repeated here.
-
-Three things Frappe does *not* do for a custom rule, which is all this module is:
-
-1. Pass anything but path parameters. Body and query live in `frappe.form_dict`,
-   which Frappe has already parsed correctly — for a JSON request it holds the
-   body alone, for a form request the query and form merged
-   (`frappe/app.py::make_form_dict`).
-2. Leave a returned dict alone. Frappe nests it under `frappe.response["data"]`,
-   which would double-wrap the envelope `handle_api_errors` builds. Returning a
-   Response avoids that.
-3. Tell the middleware how each path authenticates. A route declares exactly
-   one scheme, `auth="jwt"` (the default), `"api_key"` or `"public"`, and is
-   registered with the middleware under it, so the two can never drift apart.
-
-TLS, HSTS and transport security headers belong to nginx. 404/405 belong to
-Frappe's matcher. Neither appears here.
-"""
+"""Expose plain Python functions as REST routes on Frappe's own URL map. See docs/ARCHITECTURE.md, Routing."""
 
 import importlib
 import inspect
@@ -72,35 +48,7 @@ def rest(
 	request_types: tuple[str, ...] | None = None,
 	response_types: tuple[str, ...] | None = None,
 ) -> Callable:
-	"""Expose `fn` at `path`, and return `fn` unchanged.
-
-	`auth` is the one scheme the path accepts: `"jwt"` (default), `"api_key"`
-	(a Frappe API key, as the gateway sends for partners) or `"public"`.
-	`roles` applies to `"api_key"` only: the key's user must hold one of them.
-	`auth=("jwt", "api_key")` takes either, for callers moving from API keys to
-	JWTs; it is a transition, not a design (see the middleware docstring).
-	`allow_guest=True` is the older spelling of `auth="public"`. A path takes one
-	scheme for all its methods, because the middleware decides by path.
-
-	`cache_seconds` lets a client reuse a successful GET for that long
-	(`Cache-Control: private, max-age=N`). Frappe's default is `no-store`, so a
-	route opts in; only the owner of the data knows how long it stays valid.
-
-	`security`, `request_types` and `response_types` only describe the route to the
-	OpenAPI generator. `security` names a scheme the app defines (the spec's default
-	is bearer, or none for a public route) for a route that takes a different
-	credential. `request_types` lists the body media types when it is not JSON only,
-	e.g. `("application/json", "multipart/form-data")`. `response_types` lists the
-	media types of a route that returns a file rather than the JSON envelope.
-
-	The wrapper is registered as the rule's endpoint; the module-level name stays
-	bound to the original function, so any direct caller is unaffected by the
-	function also being routed.
-
-	Exceptions are deliberately not caught. Endpoints carry `@handle_api_errors`,
-	which turns them into envelopes already, and anything escaping that is better
-	served by Frappe's `handle_exception` than by a second copy of it here.
-	"""
+	"""Expose `fn` at `path` under one auth scheme (`jwt`, `api_key` or `public`), and return `fn` unchanged."""
 
 	auth, roles = _resolve_auth(path, auth, allow_guest, roles)
 
@@ -227,13 +175,7 @@ _REGISTRATION_LOCK = threading.Lock()
 
 
 def ensure_routes_registered() -> None:
-	"""Add every declared rule to Frappe's URL map and claim the namespace.
-
-	Wired as a `before_request` hook. The rule list and the middleware registry
-	are per-process in-memory state, so this has to run in each worker rather
-	than once at install time. Frappe only runs hooks of apps installed on the
-	current site, so no installed-app check is needed here.
-	"""
+	"""`before_request` hook: add every declared rule to Frappe's URL map and claim the namespace, per worker."""
 	global _REGISTERED
 	if _REGISTERED:
 		return
@@ -264,12 +206,7 @@ def ensure_routes_registered() -> None:
 
 
 def register_declared_paths(prefix: str = NAMESPACE) -> None:
-	"""Register every path declared through `rest` so far with the middleware, by scheme.
-
-	A consumer that declares its routes with this module's `rest` calls this after
-	importing its route modules, so its public and API-key paths are registered
-	too. Registration is additive, so calling it again is safe.
-	"""
+	"""Register every path declared through `rest` with the middleware, by scheme. Safe to call again."""
 	register_namespace(
 		prefix=prefix,
 		exempt_paths=sorted(_exempt_paths),
@@ -279,12 +216,7 @@ def register_declared_paths(prefix: str = NAMESPACE) -> None:
 
 
 def make_route_registrar(modules: list[str], prefix: str = NAMESPACE) -> Callable[[], None]:
-	"""A `before_request` hook for an app that declares its routes with this module's `rest`.
-
-	Imports `modules` (importing them is what declares the routes), adds every declared
-	rule to Frappe's URL map and claims `prefix` with the middleware, once per worker.
-	The state is per-process, so it has to run in each worker rather than at install time.
-	"""
+	"""A `before_request` hook that imports `modules`, adds their rules and claims `prefix`, once per worker."""
 	registered = False
 	lock = threading.Lock()
 

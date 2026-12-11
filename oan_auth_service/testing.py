@@ -1,9 +1,4 @@
-"""Test helpers shared by every app that depends on oan_auth_service.
-
-Plain functions, no base class: callers keep whatever test class they already
-use. `dispatch_request` is the default `dispatch` for `api_request`; an app calls its
-own `ensure_routes_registered()` first.
-"""
+"""Test helpers shared by every app that depends on oan_auth_service. See docs/ARCHITECTURE.md, Testing helpers."""
 
 import json as jsonlib
 
@@ -17,23 +12,8 @@ from oan_auth_service.api import tokens
 from oan_auth_service.api.middleware import validate_jwt_request
 
 
-def bearer_for(user: str) -> str:
-	"""A signed access token for `user`, carrying the roles the server resolves for them.
-
-	The site needs JWT key material (`jwt_private_keys`, `jwt_current_kid`), as
-	`oan_auth_service.tests.utils.configured_keys` provides.
-	"""
-	token, _ttl = tokens.issue_access_token(user, tokens.resolve_roles(user))
-	return token
-
-
 def dispatch_request(request: Request) -> Response:
-	"""Run `request` through the registered routes the way the app server would.
-
-	The path is matched as given (`/api/v1/...`). An unknown path or a wrong method answers
-	with the werkzeug error response. Authentication is the middleware's job, which
-	`api_request` runs first.
-	"""
+	"""Run `request` through the registered routes the way the app server would. Authentication is the middleware's."""
 	try:
 		endpoint, path_args = frappe.api.API_URL_MAP.bind_to_environ(request.environ).match(
 			request.path, method=request.method
@@ -54,15 +34,11 @@ def api_request(
 	token: str | None = None,
 	headers: dict | None = None,
 ) -> Response:
-	"""Send one request through the JWT middleware and `dispatch`, as the gateway would.
-
-	`user` mints a token for that user; `token` sends one as given; neither sends
-	no credentials. `dispatch` is `dispatch_request`, or an app's own. The session
-	user is restored afterwards, so one call cannot leak a login into the next.
-	"""
+	"""Send one request through the JWT middleware and `dispatch`, as the gateway would."""
 	request_headers = dict(headers or {})
 	if user and not token:
-		token = bearer_for(user)
+		# The site needs JWT key material, as `oan_auth_service.tests.utils.configured_keys` provides.
+		token, _ttl = tokens.issue_access_token(user, tokens.resolve_roles(user))
 	if token:
 		request_headers["Authorization"] = f"Bearer {token}"
 
@@ -85,14 +61,13 @@ def api_request(
 		try:
 			validate_jwt_request(request)
 		except Exception as exc:
-			return _error_response(exc)
+			# What Frappe's `handle_exception` would send for an error raised by the middleware.
+			body = {"status": "error", "message": str(exc), "code": type(exc).__name__}
+			return Response(
+				jsonlib.dumps(body),
+				status=getattr(exc, "http_status_code", None) or 500,
+				mimetype="application/json",
+			)
 		return dispatch(request)
 	finally:
 		frappe.set_user(previous_user)  # nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser
-
-
-def _error_response(exc: Exception) -> Response:
-	"""What Frappe's `handle_exception` would send for an error raised by the middleware."""
-	status = getattr(exc, "http_status_code", None) or 500
-	body = {"status": "error", "message": str(exc), "code": type(exc).__name__}
-	return Response(jsonlib.dumps(body), status=status, mimetype="application/json")

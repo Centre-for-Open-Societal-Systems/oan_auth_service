@@ -1,17 +1,7 @@
 # Copyright (c) 2026, COSS - Centre for Open Societal Systems and contributors
 # For license information, please see license.txt
 
-"""Building blocks for the OpenAPI generators of every app on the shared router.
-
-Build-time tooling, not request handling: nothing under `api/` imports this, and it
-runs only from an app's `openapi/generate_openapi_spec.py`.
-
-What can come from the code does. `@route` registers the path, method and summary;
-`@validate_request` names the Pydantic model that validates the request, and that
-model is turned into the request body (or, on a GET, the query parameters), so the
-documented contract is the validation that actually runs. Responses are still
-described by hand in each app, because handlers return plain dicts.
-"""
+"""Building blocks for the OpenAPI generators of every app on the shared router. Build-time only."""
 
 import inspect
 from typing import Any
