@@ -144,12 +144,26 @@ def validate_mobile(v: str | None) -> str:
 		parsed = None
 
 	if parsed is None or phonenumbers.number_type(parsed) not in _MOBILE_TYPES:
-		frappe.throw(
-			_("Enter a valid mobile number in international format, e.g. +251911223344"),
-			frappe.ValidationError,
-		)
+		raise ValueError(_("Enter a valid mobile number in international format, e.g. +251911223344"))
 
 	return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+
+
+def validate_phone_string(v: str | None) -> str | None:
+	"""`validate_mobile` for an optional field: None and "" pass through."""
+	return validate_mobile(v) if v else v
+
+
+def validate_user_email_string(v: str | None) -> str | None:
+	"""Validate an email that names a User and return it as Frappe stores it.
+
+	`User.autoname` stores the name as `email.strip().lower()`. Postgres compares names
+	case-sensitively, so a lookup with the address as typed (`VibhuT@x.in`) misses the
+	user created as `vibhut@x.in`. Normalising here keeps every later lookup, and the
+	comparison with `frappe.session.user`, on the stored name.
+	"""
+	v = validate_email_string(v)
+	return v.strip().lower() if v else v
 
 
 def split_phone_number(
@@ -201,6 +215,9 @@ def assemble_phone_number(phone: str | None, country_code: str | None = None) ->
 
 SafeDate = Annotated[str | None, BeforeValidator(validate_date_string)]
 SafeEmail = Annotated[str | None, BeforeValidator(validate_email_string)]
+UserEmail = Annotated[str, BeforeValidator(validate_user_email_string)]
+SafePhone = Annotated[str | None, BeforeValidator(validate_phone_string)]
+RequiredPhone = Annotated[str, BeforeValidator(validate_mobile)]
 
 
 # ---------------------------------------------------------------------------

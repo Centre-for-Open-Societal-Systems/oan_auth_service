@@ -1,18 +1,20 @@
 """Test helpers shared by every app that depends on oan_auth_service.
 
 Plain functions, no base class: callers keep whatever test class they already
-use. Each app owns its own URL map, so `api_request` takes that app's dispatcher
-rather than importing one.
+use. `dispatch_request` is the default `dispatch` for `api_request`; an app calls its
+own `ensure_routes_registered()` first.
 """
 
 import json as jsonlib
 
 import frappe
+import frappe.api
+from werkzeug.exceptions import HTTPException
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request, Response
 
 from oan_auth_service.api import tokens
-from oan_auth_service.api.middleware import validate_jwt_request
+from oan_auth_service.api.middleware import AUTH_JWT, validate_jwt_request
 
 
 def bearer_for(user: str) -> str:
@@ -23,6 +25,26 @@ def bearer_for(user: str) -> str:
 	"""
 	token, _ttl = tokens.issue_access_token(user, tokens.resolve_roles(user))
 	return token
+
+
+def dispatch_request(request: Request) -> Response:
+	"""Run `request` through the registered routes the way the app server would.
+
+	The path may be given with or without the `/api` prefix. An unknown path or a wrong
+	method answers with the werkzeug error response. A JWT route reached as Guest is
+	refused here too, as the backstop for a path the middleware does not know.
+	"""
+	path = request.path if request.path.startswith("/api/") else f"/api{request.path}"
+	try:
+		endpoint, path_args = frappe.api.API_URL_MAP.bind_to_environ(request.environ).match(
+			path, method=request.method
+		)
+	except HTTPException as e:
+		return e.get_response(request.environ)
+
+	if endpoint._route["auth"] == AUTH_JWT and frappe.session.user == "Guest":
+		raise frappe.AuthenticationError(frappe._("Authentication required"))
+	return endpoint(**path_args)
 
 
 def api_request(
@@ -38,7 +60,7 @@ def api_request(
 	"""Send one request through the JWT middleware and `dispatch`, as the gateway would.
 
 	`user` mints a token for that user; `token` sends one as given; neither sends
-	no credentials. `dispatch` is the app's `dispatch_rest_request`. The session
+	no credentials. `dispatch` is `dispatch_request`, or an app's own. The session
 	user is restored afterwards, so one call cannot leak a login into the next.
 	"""
 	request_headers = dict(headers or {})
