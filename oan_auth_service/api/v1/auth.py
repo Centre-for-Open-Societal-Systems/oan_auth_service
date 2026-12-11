@@ -872,26 +872,14 @@ def _sms_gateway_configured() -> bool:
 	return bool(frappe.db.get_single_value("SMS Settings", "sms_gateway_url"))
 
 
-def _deliver_reset_by_sms(user: str, mobile_no: str) -> None:
-	"""Generate a numeric reset code and text it to the account's phone."""
-	from frappe.core.doctype.sms_settings.sms_settings import _send_sms
+def _issue_reset_otp(user: str) -> str | None:
+	"""Generate and store a numeric reset code for `user`, or None when over the daily cap.
 
-	if not _sms_gateway_configured():
-		# Logged, not raised. The caller must not learn that this account was the
-		# phone-only kind, and must not be able to tell a misconfigured site from
-		# an address that has no account — both of which a distinct error here
-		# would reveal.
-		frappe.logger().error(
-			"Password reset requested for a phone-only account but no SMS gateway is configured; "
-			"no code was sent."
-		)
-		return
-
-	# Silent when over the cap: raising would tell the caller this account exists
-	# and has a phone. Counted per resolved user and never reset, unlike the
-	# attempt counter below.
+	Silent when over the cap: raising would tell the caller this account exists.
+	Counted per resolved user and never reset, unlike the attempt counter below.
+	"""
 	if incr_counter(_otp_issued_cache_key(user), 86400) > settings.password_reset_otp_max_issued_per_day():
-		return
+		return None
 
 	otp = "".join(secrets.choice("0123456789") for _ in range(settings.password_reset_otp_length()))
 
@@ -909,6 +897,28 @@ def _deliver_reset_by_sms(user: str, mobile_no: str) -> None:
 	# inheriting the failed guesses spent against the code it replaced.
 	frappe.cache.delete_value(_otp_attempts_cache_key(user))
 
+	return otp
+
+
+def _deliver_reset_by_sms(user: str, mobile_no: str) -> None:
+	"""Generate a numeric reset code and text it to the account's phone."""
+	from frappe.core.doctype.sms_settings.sms_settings import _send_sms
+
+	if not _sms_gateway_configured():
+		# Logged, not raised. The caller must not learn that this account was the
+		# phone-only kind, and must not be able to tell a misconfigured site from
+		# an address that has no account — both of which a distinct error here
+		# would reveal.
+		frappe.logger().error(
+			"Password reset requested for a phone-only account but no SMS gateway is configured; "
+			"no code was sent."
+		)
+		return
+
+	otp = _issue_reset_otp(user)
+	if not otp:
+		return
+
 	minutes = settings.password_reset_otp_ttl() // 60
 	# Queued so a slow gateway cannot hold a worker or change the response time;
 	# after commit so a rolled-back request never sends a code it did not store.
@@ -922,37 +932,43 @@ def _deliver_reset_by_sms(user: str, mobile_no: str) -> None:
 	)
 
 
-def _deliver_reset_by_email(user_doc, login_email: str) -> None:
-	"""Mail a reset link to the address the account actually signs in with.
+def _deliver_reset_by_email(user: str, login_email: str) -> None:
+	"""Mail a numeric reset code to the address the account actually signs in with.
 
-	Frappe addresses this mail to `self.email` (user/user.py:578), which on this
-	schema is always the synthetic `@id.openagrinet.internal` address — no
-	mailbox exists behind it, so the link would be delivered nowhere.
-
-	The recipient is redirected by assigning the real address to the in-memory
-	document and letting Frappe send as it normally would. The alternative,
-	taking the link from `_reset_password(send_email=False)` and calling
-	`frappe.sendmail` directly, means restating the argument set that
-	`send_login_mail` assembles (user/user.py:556-562) — `first_name`,
-	`created_by` and the rest that `password_reset.html` renders — and losing the
-	`reset_password_template` System Setting, which lets a site replace the mail
-	with its own Email Template (user/user.py:510). Both would be silently wrong:
-	a missing arg renders as a blank, not an error.
-
-	Nothing persists. `_reset_password` writes the key with `db_set`, which
-	updates only that column, and this document is discarded afterwards — so the
-	assignment below never reaches `tabUser.email`, where `validate` would
-	overwrite it with `name` on the next save anyway (user/user.py:222).
+	Frappe would address its own reset mail to `User.email`, which on this schema
+	is always the synthetic `@id.openagrinet.internal` address with no mailbox
+	behind it, so the code is sent to `login_email` directly. The user types it
+	back with their identifier on the reset screen, the same as the SMS code.
 	"""
-	user_doc.email = login_email
-	user_doc._reset_password(send_email=True)
+	otp = _issue_reset_otp(user)
+	if not otp:
+		return
+
+	minutes = settings.password_reset_otp_ttl() // 60
+	frappe.sendmail(
+		recipients=[login_email],
+		subject=_("Your password reset code"),
+		message=(
+			"<h2>{title}</h2>"
+			"<p>{intro}</p>"
+			'<p style="font-size:28px;font-weight:700;letter-spacing:6px">{otp}</p>'
+			"<p>{ignore}</p>"
+		).format(
+			title=_("Reset your password"),
+			intro=_("Enter this code on the reset page. It expires in {0} minutes.").format(minutes),
+			otp=otp,
+			ignore=_(
+				"If you didn't request this, you can safely ignore this email. Your password won't be changed."
+			),
+		),
+	)
 
 
 @route(
 	"/password/forgot",
 	auth="public",
 	summary="Initiate password recovery",
-	description="Initiate password recovery for an account via email reset link or SMS OTP code.",
+	description="Initiate password recovery for an account: a numeric reset code is sent by email, or by SMS for a phone-only account.",
 )
 @route(
 	"/forgot-password",
@@ -970,12 +986,12 @@ def _deliver_reset_by_email(user_doc, login_email: str) -> None:
 def forgot_password(usr: str):
 	"""Start a reset over whichever channel the account actually has.
 
-	One endpoint, two deliveries. An account with a login email gets a link; a
-	phone-only account gets a numeric code by SMS, because on this schema the
-	link would otherwise be mailed to a synthetic address with no mailbox behind
-	it. The caller does not choose, and is not told which happened: the client
-	knows which kind of identifier its user typed, so it can show the right next
-	screen without the server confirming that an account exists.
+	One endpoint, two deliveries. An account with a login email gets a numeric
+	code by email; a phone-only account gets the same code by SMS, because on
+	this schema Frappe would otherwise mail to a synthetic address with no
+	mailbox behind it. The caller does not choose, and is not told which
+	happened, so the client shows the same code-entry screen without the server
+	confirming that an account exists.
 
 	Every path returns the same message and the same status. Frappe's own
 	`reset_password` is careful about this (user/user.py:1150-1152) and so is
@@ -999,7 +1015,7 @@ def forgot_password(usr: str):
 
 		if enabled:
 			if login_email:
-				_deliver_reset_by_email(frappe.get_doc("User", user), login_email)
+				_deliver_reset_by_email(user, login_email)
 			elif mobile_no:
 				_deliver_reset_by_sms(user, mobile_no)
 
