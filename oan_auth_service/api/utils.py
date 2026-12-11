@@ -757,7 +757,7 @@ def handle_api_errors(func):
 					for m in getattr(frappe.local, "message_log", [])
 				]
 				if logged:
-					message = " | ".join(filter(None, logged))
+					message = " | ".join(m for m in logged if m)
 				else:
 					first = e.args[0] if e.args else str(e)
 					if isinstance(first, dict):
