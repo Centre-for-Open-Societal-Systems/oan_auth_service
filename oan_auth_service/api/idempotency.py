@@ -82,7 +82,7 @@ def idempotent(fn: Callable | None = None, *, required: bool = False) -> Callabl
 	def decorator(fn: Callable) -> Callable:
 		@wraps(fn)
 		def wrapper(*args, **kwargs):
-			request = frappe.request
+			request = getattr(frappe.local, "request", None)
 			if request is None or request.method not in _METHODS:
 				return fn(*args, **kwargs)
 
