@@ -154,18 +154,6 @@ def validate_phone_string(v: str | None) -> str | None:
 	return validate_mobile(v) if v else v
 
 
-def validate_user_email_string(v: str | None) -> str | None:
-	"""Validate an email that names a User and return it as Frappe stores it.
-
-	`User.autoname` stores the name as `email.strip().lower()`. Postgres compares names
-	case-sensitively, so a lookup with the address as typed (`VibhuT@x.in`) misses the
-	user created as `vibhut@x.in`. Normalising here keeps every later lookup, and the
-	comparison with `frappe.session.user`, on the stored name.
-	"""
-	v = validate_email_string(v)
-	return v.strip().lower() if v else v
-
-
 def split_phone_number(
 	phone_str: str | None, default_region: str | None = None
 ) -> tuple[str | None, str | None]:
@@ -215,7 +203,6 @@ def assemble_phone_number(phone: str | None, country_code: str | None = None) ->
 
 SafeDate = Annotated[str | None, BeforeValidator(validate_date_string)]
 SafeEmail = Annotated[str | None, BeforeValidator(validate_email_string)]
-UserEmail = Annotated[str, BeforeValidator(validate_user_email_string)]
 SafePhone = Annotated[str | None, BeforeValidator(validate_phone_string)]
 RequiredPhone = Annotated[str, BeforeValidator(validate_mobile)]
 
