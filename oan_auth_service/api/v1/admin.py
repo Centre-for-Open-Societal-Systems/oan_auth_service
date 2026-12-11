@@ -995,7 +995,7 @@ def _role_row(role: str) -> dict:
 	methods=("POST",),
 	status=201,
 	summary="Admin: create a role",
-	description="Create a role for this service. The name needs no service prefix; a role outside it is managed by the other role endpoints once it exists on the service's Keycloak client, which this call also creates it on. The role has no desk access and no permissions until you grant them.",
+	description="Create a role for this service. The name needs no service prefix; a role outside it is managed by the other role endpoints once it exists on the service's Keycloak client, which this call also creates it on. Idempotent: a role that already exists is not recreated but is still created on the Keycloak client if missing. The role has no desk access and no permissions until you grant them.",
 )
 @validate_request(AdminCreateRoleSchema)
 @handle_api_errors
@@ -1004,15 +1004,18 @@ def create_role(role: str):
 	role = role.strip()
 	if not role or role in _RESERVED_ROLES:
 		frappe.throw(_("Role '{0}' cannot be created").format(role), frappe.ValidationError)
-	if frappe.db.exists("Role", role):
-		frappe.throw(_("Role '{0}' already exists").format(role), frappe.DuplicateEntryError)
-
-	doc = frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0, "is_custom": 1})
-	doc.insert(ignore_permissions=True)
-	# Before the commit: if Keycloak refuses, the request rolls the Frappe role back too.
+	existed = frappe.db.exists("Role", role)
+	if not existed:
+		doc = frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0, "is_custom": 1})
+		doc.insert(ignore_permissions=True)
+	# A role already in Frappe is still mirrored, so a retry repairs one missing from Keycloak.
+	# Before the commit: if Keycloak refuses, the request rolls a new Frappe role back too.
 	keycloak = keycloak_roles.sync_role(role)
 	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
-	return success_response(data={**_role_row(role), "keycloak": keycloak}, message=_("Role created"))
+	return success_response(
+		data={**_role_row(role), "keycloak": keycloak},
+		message=_("Role already existed; mirrored to Keycloak") if existed else _("Role created"),
+	)
 
 
 @route(
