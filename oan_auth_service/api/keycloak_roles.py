@@ -1,20 +1,6 @@
-"""Mirror a service role into Keycloak, so the role a user is granted there is the role Frappe knows.
+"""Mirror a service role into the Keycloak client of every login option.
 
-A delegated login turns the token's client roles of a login option's `application` into Frappe roles of
-the same name (see `iam_users.granted_roles`). The admin API creates and deletes the Frappe role; this
-module creates and deletes the client role of that name in the Keycloak client of every login option.
-
-Each login option (`OAN IAM Service`, one per realm) carries its own `admin_client_id` and
-`admin_client_secret` (a Password field, encrypted at rest): a service-account client of the option's own
-realm, allowed to manage clients there. Realm and Keycloak URL come from the option's `issuer`
-(`https://<host>/realms/<realm>`).
-
-An option without them is not skipped when the caller brought a bearer token that this same login option
-verified: Keycloak is then asked with the caller's own token, so Keycloak enforces the caller's own
-`manage-clients` right and no service account is needed. Any other option without them is skipped.
-
-`client_role_names` reads the roles that already exist on those Keycloak clients. The admin API uses it to treat a
-role outside the service prefix as managed once someone has put it in Keycloak first.
+See docs/ARCHITECTURE.md, Keycloak role mirroring.
 """
 
 import frappe

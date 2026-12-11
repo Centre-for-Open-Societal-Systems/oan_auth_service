@@ -1,32 +1,9 @@
 # Copyright (c) 2026, COSS - Centre for Open Societal Systems and contributors
 # For license information, please see license.txt
 
-"""One OpenAPI + APISIX generator for every app on the shared router.
+"""One OpenAPI + APISIX generator for every app on the shared router, run from the app's script.
 
-Build-time tooling, run from an app's `openapi/generate_openapi_spec.py`. Everything
-the spec needs about an endpoint is already declared on it:
-
-- `@rest(...)` gives the path, methods, auth scheme, success status and gateway tier;
-- `@validate_request(Model)` gives the request body (or, on a GET, the query string);
-- `@api_doc(...)` gives the summary, description, tags and `response_model`.
-
-so an app's script is a call, not a copy of this file:
-
-	from oan_auth_service.openapi_generator import generate_spec_and_gateway
-
-	generate_spec_and_gateway(
-		app_name="oan-da-services",
-		module="da_services",
-		title="OAN DA Services API",
-		upstream_host_env="DA_SERVICES_UPSTREAM_HOST",
-		tiers=TIERS,
-		openapi_dir=Path(__file__).parent,
-		gateway_dir=Path(__file__).parent.parent / "apisix",
-	)
-
-Anything an app cannot declare on the endpoint (a tag taxonomy, a response catalog
-for handlers that predate `response_model`, bespoke security) is passed as an
-argument. The hooks are the only app-specific code left.
+See docs/ARCHITECTURE.md, OpenAPI and gateway generation.
 """
 
 import copy
@@ -203,19 +180,7 @@ def build_openapi(
 	security_for: Callable[[str, bool], list[dict[str, list]]] | None = None,
 	customize_operation: Callable[[dict[str, Any], str, str], None] | None = None,
 ) -> dict[str, Any]:
-	"""The OpenAPI 3.0.3 document for every route `app` declared through `rest`.
-
-	`schemas` and `envelopes` are the app's hand-written response catalog, for handlers
-	with no `response_model`; they are copied, so a second build starts clean.
-	Hooks, all optional, and called with the handler's function name where they get one:
-
-	- `tag_for(path, func_name)`: tag when `@api_doc` has no `tags`;
-	- `response_for(func_name, path, method)`: envelope name when there is no `response_model`;
-	- `query_parameters_for(func_name, path, method)`: query string of a GET with no request model;
-	- `security_for(func_name, is_public)`: the operation's `security` when the route declares no
-	  `security`; default bearer, or none for a public route;
-	- `customize_operation(op, func_name, method)`: last word on a finished operation.
-	"""
+	"""The OpenAPI 3.0.3 document for every route `app` declared through `rest`, with optional per-app hooks."""
 	components = {**standard_schemas(), **copy.deepcopy(schemas or {})}
 	envelopes = copy.deepcopy(envelopes or {})
 	requests: dict[str, Any] = {}
@@ -521,14 +486,7 @@ def generate_spec_and_gateway(
 	gateway_options: dict[str, Any] | None = None,
 	**spec_options: Any,
 ) -> dict[str, Any]:
-	"""Write the OpenAPI specs and the APISIX config of one app. Returns the internal spec.
-
-	`module` is the app's Python package (`oan_grievance_service`): every module under
-	it is imported, so every route it declares is found. `app_name` is the gateway name
-	(`oan-grievance`). `spec_options` go to `build_openapi`, `gateway_options` to
-	`write_gateway`; `modules` pins the import order; `gateway=False` writes the specs only. Run through `gw.cli` so a
-	missing environment variable reads as a message, not a traceback.
-	"""
+	"""Write the OpenAPI specs and the APISIX config of one app. Returns the internal spec."""
 	import_route_modules(module, modules)
 	doc = build_openapi(
 		app=module,

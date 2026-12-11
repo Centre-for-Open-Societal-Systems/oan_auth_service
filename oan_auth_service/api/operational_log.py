@@ -1,20 +1,6 @@
-"""Structured operational logging, shared by every OAN app.
+"""Structured operational logging shared by every OAN app: JSON lines with a correlation id, and masking.
 
-One JSON object per line in `logs/oan.log` (or on stderr when `FRAPPE_STREAM_LOGGING` is
-set, as in a container). Every line has a UTC timestamp, a level, an `event` name and, inside
-a request or a scheduled job, the `correlation_id` that ties it to the rest of that work.
-
-It is Frappe's own logger (`frappe.logger`), so rotation and stream mode are the framework's.
-This module adds a JSON line format, an INFO level (Frappe leaves `frappe.log_level` unset,
-which makes every logger ERROR on a production bench), and masking.
-
-Nothing here logs a request or response body, a header value or a query value. Values that are
-logged go through `redact`, so a caller that passes a personal field by mistake still gets it
-masked. Free text (exception messages, tracebacks, paths) goes through `scrub_text`.
-
-Use `emit("area.what", level, **fields)` for an event and `log_error(title)` in an `except`
-block (instead of `frappe.log_error`). The request hooks that set the correlation id and log
-each request are in `request_log.py`.
+See docs/ARCHITECTURE.md, Operational logging.
 """
 
 import json
@@ -173,10 +159,6 @@ _USER_KEYS = {
 }
 
 
-def _split(key: str) -> list[str]:
-	return [p for p in re.split(r"[^a-z0-9]+", key.lower()) if p]
-
-
 def is_secret_key(key) -> bool:
 	name = str(key).lower()
 	return name in _SECRET_EXACT or any(part in name for part in _SECRET_PARTS)
@@ -187,7 +169,7 @@ def _mask_for_key(key: str):
 	if name in _USER_KEYS:
 		return mask_user
 	for parts, fn in _PII_RULES:
-		if any(p in name if len(p) > 3 else p in _split(name) for p in parts):
+		if any(p in name if len(p) > 3 else p in re.split(r"[^a-z0-9]+", name) for p in parts):
 			return fn
 	if any(p in name for p in _PII_PARTS):
 		return lambda _v: MASKED
@@ -259,26 +241,8 @@ _LOCAL_VAR = re.compile(r"^(\s{4,})([A-Za-z_][A-Za-z0-9_]*) = ")
 SCAN_FACTOR = 4
 
 
-def _cut(value: str, limit: int, keep: str) -> str:
-	"""`value` within `limit` characters in all, marker included, from its head or its tail."""
-	if len(value) <= limit:
-		return value
-	marker = TRUNCATED_START if keep == "tail" else TRUNCATED_END
-	if limit <= len(marker):
-		# No room for a marker as well: a hard cut still honours the limit.
-		return (value[-limit:] if keep == "tail" else value[:limit]) if limit > 0 else ""
-	room = limit - len(marker)
-	return marker + value[-room:] if keep == "tail" else value[:room] + marker
-
-
 def scrub_text(text, limit: int = MAX_TEXT, keep: str = "head") -> str:
-	"""Remove credentials and personal data from free text, then cap its length.
-
-	For anything a person or a library wrote: exception messages, tracebacks, paths.
-	Order matters: a credential is removed before the email pass could half-mask it.
-	The result is never longer than `limit`, marker included. `keep="tail"` keeps the end,
-	which is where a traceback's exception message is.
-	"""
+	"""Remove credentials and personal data from free text, then cap its length (`keep="tail"` keeps the end)."""
 	if text is None:
 		return ""
 	value = str(text)
@@ -290,17 +254,19 @@ def scrub_text(text, limit: int = MAX_TEXT, keep: str = "head") -> str:
 	value = _SECRET_PAIR.sub(lambda m: f"{m.group(1)}{REDACTED}", value)
 	value = _EMAIL.sub(lambda m: mask_email(m.group(0)), value)
 	value = _PHONE.sub(lambda m: mask_phone(m.group(0)), value)
-	return _cut(value, limit, keep)
+	# Within `limit` characters in all, marker included, from the head or the tail.
+	if len(value) <= limit:
+		return value
+	marker = TRUNCATED_START if keep == "tail" else TRUNCATED_END
+	if limit <= len(marker):
+		# No room for a marker as well: a hard cut still honours the limit.
+		return (value[-limit:] if keep == "tail" else value[:limit]) if limit > 0 else ""
+	room = limit - len(marker)
+	return marker + value[-room:] if keep == "tail" else value[:room] + marker
 
 
 def scrub_traceback(text, limit: int = ERROR_LOG_LIMIT) -> str:
-	"""`scrub_text` for a traceback, which may list each frame's local variables.
-
-	Frappe blanks variables named `password` or `token` there (and, from 16.55, includes
-	variables only in developer mode); this also blanks one named for a credential or personal
-	field (`submitter_name = ...`), and personal keys inside a dict or document dump. The end is
-	kept when it is cut: that is the exception message.
-	"""
+	"""`scrub_text` for a traceback, also blanking local variables named for a credential or personal field."""
 	lines = []
 	for line in str(text or "")[-limit * SCAN_FACTOR :].split("\n"):
 		match = _LOCAL_VAR.match(line)
@@ -317,13 +283,7 @@ def scrub_traceback(text, limit: int = ERROR_LOG_LIMIT) -> str:
 
 
 def redact(value, key=None, _depth: int = 0):
-	"""A copy of `value` that is safe to log.
-
-	Keys that name a credential become `[REDACTED]`; keys that name personal data are masked
-	(an email keeps its first letter and domain, a phone its last two digits, and free
-	text fields are dropped). Remaining strings are scrubbed for anything that looks like
-	either. Containers are walked to a fixed depth, so a deep structure cannot cost much.
-	"""
+	"""A copy of `value` that is safe to log: credential keys redacted, personal keys masked, strings scrubbed."""
 	if key is not None:
 		if is_secret_key(key):
 			return REDACTED
@@ -360,16 +320,7 @@ _CORRELATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{7,63}")
 
 
 def ensure_correlation_id(candidate=None) -> str:
-	"""Set the id for this request or job unless one is already set, and return it.
-
-	With Frappe's monitor on (`monitor: 1`) the id is the monitor's trace id, so these lines, the
-	monitor log, background jobs and Sentry share one. Otherwise it is `candidate`, a caller's
-	`X-Request-Id`, if it is a plain token of 8 to 64 characters; anything else (a space, a quote, a
-	line break, too long) is how a client forges log lines, so it is replaced by a UUID.
-
-	The envelope helpers read `frappe.local.request_id`, so this is the id in `request_id` and the
-	`X-Request-Id` header.
-	"""
+	"""Set the id for this request or job unless one is already set, and return it."""
 	current = getattr(frappe.local, "request_id", None)
 	if current:
 		return current
@@ -449,21 +400,7 @@ def emit(event: str, level: int = logging.INFO, **fields) -> None:
 
 
 def log_error(title: str, message: str | None = None, **kwargs) -> None:
-	"""`frappe.log_error` plus a structured line, both free of credentials and personal data.
-
-	Called from `except` blocks, so it never raises: a failure to store the row is noted on the
-	structured line (`error_log_failed`) rather than replacing the error being handled.
-
-	The Error Log row has the correlation id on its first line, then what `frappe.log_error`
-	would have stored (with no message, the traceback), scrubbed: variables named for a
-	credential or a personal field are blanked, and an email, phone number or token anywhere in
-	the text is masked. When the text is too long the *end* is kept, because a traceback's
-	exception message is its last line.
-
-	The structured line carries the title, the exception type, that last line as `summary`, and
-	the tail of the plain traceback as `detail`. `kwargs` go to `frappe.log_error` (for example
-	`defer_insert`).
-	"""
+	"""`frappe.log_error` plus a structured line, both scrubbed. Never raises, so it is safe in `except` blocks."""
 	exc = sys.exc_info()[0]
 	exc_type = exc.__name__ if exc else None
 
@@ -501,14 +438,7 @@ def log_error(title: str, message: str | None = None, **kwargs) -> None:
 
 
 def auth_failure(reason: str, level: int = logging.WARNING) -> None:
-	"""`security.auth_failure`, with the reason the caller was refused.
-
-	Emitted where the refusal is decided, which is two places: the auth middleware (`_reject`: a
-	missing, expired or forged token) and `handle_api_errors` for an endpoint that answers 401 (a
-	wrong password, a bad refresh token). The caller is told one undifferentiated 401; the reason
-	is for this line. It records what the request looked like: which kind of credential was offered
-	(never the credential), from where, and for which account.
-	"""
+	"""Emit `security.auth_failure` with the reason the caller was refused; the caller only sees a 401."""
 	request = getattr(frappe.local, "request", None)
 	if request is None:
 		return

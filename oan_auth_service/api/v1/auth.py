@@ -1,21 +1,7 @@
-"""Login, registration and token lifecycle endpoints.
+"""Login, registration and token lifecycle endpoints, reached over REST only.
 
-These must be listed as exempt paths by every consumer that registers a
-namespace — they are how a caller obtains the token the middleware demands, so
-requiring one here would deadlock.
-
-Endpoints are reached over REST only (`@route`, e.g. `POST /api/v1/auth/login`).
-There is no `/api/method/` RPC surface: nothing here is `@frappe.whitelist`ed.
-
-`@route` registers the function object it is handed, with no annotation-based
-coercion. Every endpoint taking arguments therefore carries `@validate_request`,
-and the ones that do not (`get_me`, `get_public_keys`, `get_health`,
-`get_metadata`) take no arguments. Keep it that way: an endpoint added later
-with arguments but no `@validate_request` would have no input validation.
-
-Frappe's guest-input sanitisation lives in `is_whitelisted`, which runs on the
-RPC path only, so REST guest input is not HTML-sanitised: pydantic validators
-are the sole input guard.
+Every consumer must list these as exempt paths. Every endpoint taking arguments carries
+`@validate_request`; see docs/ARCHITECTURE.md, Tokens and sessions.
 """
 
 import re
@@ -74,32 +60,7 @@ LOGIN_HANDLE_FIELDS = ("name", LOGIN_EMAIL_FIELD, "mobile_no")
 
 
 def _resolve_login_identifier(usr: str) -> str | None:
-	"""Map whatever the caller typed onto the canonical `User.name`, or None.
-
-	Accounts are keyed by an opaque synthetic address that is never shown to the
-	account holder, so with the sole exception of internal callers the string a
-	person types at login is not the primary key and has to be looked up.
-
-	Resolution lives here rather than in Frappe's `allow_login_using_mobile_number`
-	/ `allow_login_using_user_name` system settings on purpose. Those are
-	site-wide and would also change desk login, and the username one is actively
-	unsafe on this schema: `User.validate_username` fills a blank username in
-	from `first_name` (user/user.py:744) and silently blanks it on collision
-	(user.py:753-758), so enabling it would make every account answer to its
-	owner's first name.
-
-	Ambiguity fails closed. `oan_login_email` and `mobile_no` are both unique at
-	the database level, so two matches should be impossible — but a lookup that
-	silently took the first row would turn any future loss of that guarantee, to
-	a bad migration or a hand-edit, into an account-takeover path rather than an
-	error. Two rows is a bug, and it is reported as one.
-
-	Accounts provisioned by IAM-delegated login resolve to None, exactly like an
-	unknown identifier. Every password flow (login, reset, temporary password)
-	starts here, so this is the one place that keeps those accounts passwordless:
-	a password set through a reset mail would be a way in that outlives the
-	person's removal from the identity provider.
-	"""
+	"""Map whatever the caller typed onto the canonical `User.name`, or None. See docs/ARCHITECTURE.md."""
 	for fieldname in LOGIN_HANDLE_FIELDS:
 		matches = frappe.get_all("User", filters={fieldname: usr}, pluck="name", limit=2)
 
@@ -117,19 +78,7 @@ def _resolve_login_identifier(usr: str) -> str | None:
 
 
 def set_login_email(user: str, email: str | None) -> None:
-	"""Change the address an account signs in with, in both places it is stored.
-
-	The address lives twice: `User.oan_login_email`, which is authoritative and
-	the only thing `_resolve_login_identifier` reads, and `Contact Email`, which
-	exists so the rest of Frappe and any ERPNext-shaped integration can find it
-	as ordinary contact data. Two writable homes for one value drift the moment
-	either is updated alone — a user who changed their contact email would find
-	their login unchanged, with nothing to flag the mismatch.
-
-	So there is one function, and it is this one. Not routed: who may change
-	an account's login handle is a policy question, and the answer belongs to the
-	consuming app rather than to the auth service.
-	"""
+	"""Change the address an account signs in with, in both places it is stored. See docs/ARCHITECTURE.md."""
 	email = str(email).strip().lower() if email else None
 
 	frappe.db.set_value("User", user, LOGIN_EMAIL_FIELD, email)
@@ -144,23 +93,7 @@ def set_login_email(user: str, email: str | None) -> None:
 
 
 def _narrow_to_scope(roles: list[str], requested: str | list[str] | None) -> list[str] | None:
-	"""Resolve a client-requested scope against the roles the server resolved.
-
-	This is the only safe reading of "pass the role at login". The request can
-	name a subset of what the user already holds, and the token records that it
-	was minted for that purpose. It can never add a role: every name is checked
-	against the server-resolved set, and anything not held is rejected outright
-	rather than quietly dropped, so a client asking for something it cannot have
-	learns that instead of receiving a token that silently does less.
-
-	IMPORTANT — what this does not do. The scope narrows the `scope` claim, which
-	consumers can branch on. It does NOT narrow Frappe's own DocPerm layer:
-	`frappe.set_user()` re-derives the full role set from
-	`frappe.cache.hget("roles", ...)`, and overriding that cache is process-wide
-	shared state that would leak across requests. A scoped token is therefore a
-	statement of intent that consumer code can enforce, not a capability
-	reduction enforced by the framework. Treat it as defence in depth.
-	"""
+	"""Resolve a client-requested scope against the roles the server resolved; it can never add one. See docs/ARCHITECTURE.md."""
 	if not requested:
 		return None
 
@@ -252,14 +185,7 @@ class SetInitialPasswordSchema(BaseModel):
 
 
 class _SessionCredentialSchema(BaseModel):
-	"""Exactly one credential naming the session: ours, or an IAM one.
-
-	`refresh_token` is this app's opaque refresh token. `access_token` is an IAM
-	access token, expired or not: its unverified `iss` picks the login option
-	whose IAM owns the session. It travels in the body, not as Bearer: the
-	middleware validates a Bearer token even on these guest routes, and an
-	expired one would be refused before reaching them.
-	"""
+	"""Exactly one credential naming the session: `refresh_token` (ours) or an IAM `access_token`."""
 
 	refresh_token: str | None = Field(
 		default=None, min_length=1, max_length=512, description="This app's refresh token."
@@ -306,13 +232,7 @@ class ForgotPasswordSchema(BaseModel):
 
 
 class ResetPasswordSchema(BaseModel):
-	"""Completion of a reset over either channel.
-
-	`key` arrives from an emailed link; `usr` + `otp` from an SMS code. One
-	endpoint serves both because the caller should not have to know which channel
-	their account was given — `forgot_password` decided that, from what the
-	account actually has.
-	"""
+	"""Completion of a reset: `key` from the emailed link, or `usr` + `otp` from the SMS code."""
 
 	key: str | None = None
 	usr: str | None = Field(None, title=N_("Email or username"))
@@ -326,12 +246,7 @@ class ResetPasswordSchema(BaseModel):
 
 	@model_validator(mode="after")
 	def exactly_one_channel(self):
-		"""Reject a request that proves itself twice, or not at all.
-
-		Accepting both would mean deciding which one wins, and the safe answer is
-		that a request carrying a valid key *and* a wrong OTP is malformed rather
-		than authorised.
-		"""
+		"""Reject a request that proves itself with both the key and the OTP, or with neither."""
 		has_key = bool(self.key)
 		has_otp = bool(self.usr and self.otp)
 
@@ -354,13 +269,7 @@ def create_account(
 	role: str | None = None,
 	hook_kwargs: dict | None = None,
 ):
-	"""Create a User under a synthetic id, its Contact, and broadcast `on_user_registered`.
-
-	The one place an account is created, shared by self-registration and admin
-	onboarding. Role *policy* (who may assign what) is the caller's; this only
-	checks that every role exists. `password` may be None, in which case the
-	account cannot sign in until one is set. The caller commits.
-	"""
+	"""Create a User under a synthetic id and its Contact, and broadcast `on_user_registered`. The caller commits."""
 	roles = list(roles or [])
 	for r in roles:
 		if not frappe.db.exists("Role", r):
@@ -476,12 +385,7 @@ route = prefixed("/api/v1/auth")
 @handle_api_errors
 @rate_limit(limit=30, seconds=60)
 def login(usr: str, pwd: str, remember_me: bool = False, scope: str | list[str] | None = None):
-	"""Authenticate and issue an access token plus a refresh token.
-
-	`scope` is optional and may only narrow — see `_narrow_to_scope`. Roles are
-	always resolved server-side from the authenticated user; nothing the caller
-	sends can widen them.
-	"""
+	"""Authenticate and issue an access token plus a refresh token. `scope` may only narrow the roles."""
 	from frappe.auth import LoginManager
 
 	user = _resolve_login_identifier(usr)
@@ -503,7 +407,15 @@ def login(usr: str, pwd: str, remember_me: bool = False, scope: str | list[str] 
 	try:
 		login_manager.authenticate(user=user, pwd=pwd)
 	except frappe.AuthenticationError:
-		_refuse_inactive_user(user)
+		# A wrong password, a locked account or an unknown account fails earlier in
+		# authenticate() with another reason, so only the disabled-user case is
+		# upgraded to `UserNotActive`; everything else is the plain 401. The flag is
+		# checked too, so a change in Frappe's wording can only turn this off, never
+		# return the code for an account that is enabled.
+		if frappe.local.response.get("message") == _FRAPPE_USER_DISABLED and not frappe.db.get_value(
+			"User", user, "enabled"
+		):
+			raise UserNotActive(_("User is not in active status."))
 		raise
 	user = login_manager.user
 
@@ -542,17 +454,7 @@ def register_user(
 	roles: list[str] | str | None = None,
 	**kwargs,
 ):
-	"""Create a User and its role assignment and trigger registered hooks.
-
-	No tokens are issued: registering proves nothing about who owns the email or
-	phone number, so the caller must sign in (and, once verification exists,
-	verify) before holding a session.
-
-	- Guest callers can self-assign roles listed in `jwt_self_registerable_roles` in site_config.json.
-	- If no role is requested, `jwt_default_registration_role` is assigned (if configured).
-	- Authenticated administrators (e.g. System Manager) can assign any valid role.
-	- Broadcasts `on_user_registered` hooks for consuming apps to initialize and link domain DocTypes.
-	"""
+	"""Create a User and its role assignment and trigger registered hooks. Issues no tokens."""
 	# Combine singular `role` or `roles` list/string
 	raw_roles = []
 	if role:
@@ -619,7 +521,29 @@ def refresh(refresh_token: str | None = None, access_token: str | None = None):
 	"""
 	if access_token:
 		check_rate_limit(f"oan_auth:iam_refresh:{frappe.local.request_ip}", limit=60, window=60)
-		return _iam_refresh(_iam_service_for_session(access_token))
+		# This app cannot refresh an IAM token; IAM refreshes from its own session cookie.
+		# Proxying the call keeps IAM's URL out of the UI.
+		service = _iam_service_for_session(access_token)
+		cookies = _iam_session_cookies(service)
+		if iam_tokens.cookie_name(iam_tokens.SESSION_COOKIE, service.cookie_prefix) not in cookies:
+			# No IAM session to refresh: answer without calling IAM.
+			raise frappe.AuthenticationError(_("No session to refresh."))
+
+		try:
+			ok, set_cookies = iam_tokens.refresh(service, cookies)
+		except (iam_tokens.IAMUnavailableError, iam_tokens.IAMBadResponseError) as exc:
+			return _iam_error(exc)
+
+		# Relayed on failure too: IAM may clear its cookies when the session is gone.
+		_relay_set_cookies(set_cookies)
+		if not ok:
+			frappe.response["http_status_code"] = 401
+			frappe.local.message_log = []
+			return error_response(_("Session expired. Sign in again."), "AUTHENTICATION_ERROR")
+
+		access_cookie = iam_tokens.cookie_name(iam_tokens.ACCESS_COOKIE, service.cookie_prefix)
+		refreshed = any(h.split("=", 1)[0].strip() == access_cookie for h in set_cookies)
+		return success_response(data={"refreshed": refreshed})
 	if not refresh_token:
 		raise frappe.AuthenticationError(_("Invalid refresh token"))
 
@@ -682,7 +606,25 @@ def logout(refresh_token: str | None = None, access_token: str | None = None):
 	"""Revoke our refresh token or, by the token's issuer, end an IAM session."""
 	if access_token:
 		check_rate_limit(f"oan_auth:iam_logout:{frappe.local.request_ip}", limit=30, window=60)
-		return _iam_logout(_iam_service_for_session(access_token))
+		# Does what IAM's browser logout redirect would, so the user stays on the page: IAM
+		# deletes its refresh token and answers with cookie-clearing `Set-Cookie` headers,
+		# relayed here, and a redirect to the provider's `end_session_endpoint`, called here.
+		# If that call fails, its URL is returned for the browser to follow instead.
+		service = _iam_service_for_session(access_token)
+		try:
+			set_cookies, logout_url = iam_tokens.logout(service, _iam_session_cookies(service))
+		except (iam_tokens.IAMUnavailableError, iam_tokens.IAMBadResponseError) as exc:
+			return _iam_error(exc)
+
+		_relay_set_cookies(set_cookies)
+
+		data = {"logged_out": True, "provider_logout": False}
+		if logout_url:
+			if iam_tokens.end_provider_session(logout_url, service):
+				data["provider_logout"] = True
+			else:
+				data["logout_url"] = logout_url
+		return success_response(data=data)
 	if not refresh_token:
 		return success_response(data={"revoked": False})
 
@@ -707,22 +649,6 @@ def logout(refresh_token: str | None = None, access_token: str | None = None):
 _FRAPPE_USER_DISABLED = "User disabled or missing"
 
 
-def _refuse_inactive_user(user: str) -> None:
-	"""Raise `UserNotActive` if authenticate() just refused `user` only because it is disabled.
-
-	Called from login() when authenticate() fails. A wrong password, a locked
-	account or an unknown account fails earlier in authenticate() with another
-	reason, so it returns here and login() re-raises the plain 401.
-	"""
-	if frappe.local.response.get("message") != _FRAPPE_USER_DISABLED:
-		return
-	# Also check the flag itself, so a change in Frappe's wording can only turn
-	# this off, never return the code for an account that is enabled.
-	if frappe.db.get_value("User", user, "enabled"):
-		return
-	raise UserNotActive(_("User is not in active status."))
-
-
 def _refuse_temporary_password(user: str) -> None:
 	"""Raise `PasswordChangeRequired` if `user` still holds an admin-issued password."""
 	if frappe.db.get_value("User", user, MUST_CHANGE_PASSWORD_FIELD):
@@ -730,23 +656,7 @@ def _refuse_temporary_password(user: str) -> None:
 
 
 def issue_temporary_password(user: str, password: str) -> None:
-	"""Give `user` a password somebody else chose, and require them to replace it.
-
-	The one place a temporary password is written, used both when an admin creates
-	an account and when they reissue one after a forgotten password. Not
-	routed: it sets the password of whatever `user` names, so who may call it
-	on whom is the caller's decision. A consuming app must check that its caller may
-	manage this particular account before calling it.
-
-	The account can authenticate with the password but cannot open a session until
-	`set_initial_password` replaces it, so whoever typed it gains nothing lasting.
-	Any session the account already holds ends here: the refresh tokens are deleted,
-	the request middleware refuses access tokens for a flagged user, and Frappe's own
-	sessions are cleared. When the reason for a reissue is a suspected compromise,
-	"new password" has to mean "cut off the old session" too.
-
-	The caller commits.
-	"""
+	"""Give `user` a password somebody else chose, and require them to replace it. See docs/ARCHITECTURE.md."""
 	from frappe.utils.password import update_password
 
 	if is_delegated_user(user):
@@ -769,20 +679,7 @@ def issue_temporary_password(user: str, password: str) -> None:
 @handle_api_errors
 @rate_limit(limit=10, seconds=300)
 def set_initial_password(usr: str, current_password: str, new_password: str):
-	"""Rotate a temporary password into one only the account holder knows.
-
-	Guest-reachable by necessity: login refuses to mint a token while the flag is
-	set, so the caller has nothing to authorise this with except the temporary
-	password itself, which is re-verified here exactly as login would verify it.
-	It goes through the same `LoginManager.authenticate`, so guessing at it trips
-	the same account lockout as guessing at login.
-
-	Every refusal is the same "Invalid login credentials". An unknown account, a
-	wrong password and an account that is not holding a temporary password are
-	indistinguishable, which keeps an anonymous caller from learning which accounts
-	exist or which are sitting on a temporary password. It also keeps this from
-	being an unauthenticated change-password endpoint for every account on the site.
-	"""
+	"""Rotate a temporary password into one only the account holder knows. See docs/ARCHITECTURE.md."""
 	from frappe.auth import LoginManager
 	from frappe.utils.password import update_password
 
@@ -817,12 +714,7 @@ def set_initial_password(usr: str, current_password: str, new_password: str):
 
 
 def revoke_all_for_user(user: str) -> int:
-	"""Delete every refresh token held by `user`. Returns the number removed.
-
-	Not routed: this is the primitive behind "log out everywhere" and
-	behind a consumer's own response to a compromise, and the policy for when
-	either fires belongs to the consumer.
-	"""
+	"""Delete every refresh token held by `user`. Returns the number removed. Not routed."""
 	names = frappe.get_all(REFRESH_TOKEN_DOCTYPE, filters={"user": user}, pluck="name")
 
 	for name in names:
@@ -834,12 +726,7 @@ def revoke_all_for_user(user: str) -> int:
 
 
 def on_logout(login_manager):
-	"""Registered as Frappe's `on_logout` hook.
-
-	Without this, a desk logout ends the session cookie but leaves every refresh
-	token live for its full lifetime — a user who believes they logged out has
-	not, from this service's point of view.
-	"""
+	"""Frappe `on_logout` hook: revoke the user's refresh tokens on a desk logout."""
 	user = getattr(login_manager, "user", None)
 	if user and user != "Guest":
 		revoke_all_for_user(user)
@@ -853,32 +740,16 @@ def _otp_attempts_cache_key(user: str) -> str:
 	return f"oan_auth:pwreset_otp_attempts:{user}"
 
 
-def _otp_issued_cache_key(user: str) -> str:
-	return f"oan_auth:pwreset_otp_issued:{user}"
-
-
-def _sms_gateway_configured() -> bool:
-	"""Whether an SMS actually has somewhere to go.
-
-	Worth checking because `_send_sms` does not fail when it has nowhere to send:
-	with no gateway URL it calls `msgprint` and returns normally
-	(sms_settings.py:112). Left unguarded, a phone-only reset would report
-	success to the caller, record nothing, and deliver nothing — the user would
-	wait for a code that was never sent.
-	"""
-	if frappe.get_hooks("send_sms"):
-		return True
-
-	return bool(frappe.db.get_single_value("SMS Settings", "sms_gateway_url"))
-
-
 def _issue_reset_otp(user: str) -> str | None:
 	"""Generate and store a numeric reset code for `user`, or None when over the daily cap.
 
 	Silent when over the cap: raising would tell the caller this account exists.
 	Counted per resolved user and never reset, unlike the attempt counter below.
 	"""
-	if incr_counter(_otp_issued_cache_key(user), 86400) > settings.password_reset_otp_max_issued_per_day():
+	if (
+		incr_counter(f"oan_auth:pwreset_otp_issued:{user}", 86400)
+		> settings.password_reset_otp_max_issued_per_day()
+	):
 		return None
 
 	otp = "".join(secrets.choice("0123456789") for _ in range(settings.password_reset_otp_length()))
@@ -898,70 +769,6 @@ def _issue_reset_otp(user: str) -> str | None:
 	frappe.cache.delete_value(_otp_attempts_cache_key(user))
 
 	return otp
-
-
-def _deliver_reset_by_sms(user: str, mobile_no: str) -> None:
-	"""Generate a numeric reset code and text it to the account's phone."""
-	from frappe.core.doctype.sms_settings.sms_settings import _send_sms
-
-	if not _sms_gateway_configured():
-		# Logged, not raised. The caller must not learn that this account was the
-		# phone-only kind, and must not be able to tell a misconfigured site from
-		# an address that has no account — both of which a distinct error here
-		# would reveal.
-		frappe.logger().error(
-			"Password reset requested for a phone-only account but no SMS gateway is configured; "
-			"no code was sent."
-		)
-		return
-
-	otp = _issue_reset_otp(user)
-	if not otp:
-		return
-
-	minutes = settings.password_reset_otp_ttl() // 60
-	# Queued so a slow gateway cannot hold a worker or change the response time;
-	# after commit so a rolled-back request never sends a code it did not store.
-	frappe.enqueue(
-		_send_sms,
-		queue="short",
-		enqueue_after_commit=True,
-		receiver_list=[mobile_no],
-		msg=_("{0} is your password reset code. It expires in {1} minutes.").format(otp, minutes),
-		success_msg=False,
-	)
-
-
-def _deliver_reset_by_email(user: str, login_email: str) -> None:
-	"""Mail a numeric reset code to the address the account actually signs in with.
-
-	Frappe would address its own reset mail to `User.email`, which on this schema
-	is always the synthetic `@id.openagrinet.internal` address with no mailbox
-	behind it, so the code is sent to `login_email` directly. The user types it
-	back with their identifier on the reset screen, the same as the SMS code.
-	"""
-	otp = _issue_reset_otp(user)
-	if not otp:
-		return
-
-	minutes = settings.password_reset_otp_ttl() // 60
-	frappe.sendmail(
-		recipients=[login_email],
-		subject=_("Your password reset code"),
-		message=(
-			"<h2>{title}</h2>"
-			"<p>{intro}</p>"
-			'<p style="font-size:28px;font-weight:700;letter-spacing:6px">{otp}</p>'
-			"<p>{ignore}</p>"
-		).format(
-			title=_("Reset your password"),
-			intro=_("Enter this code on the reset page. It expires in {0} minutes.").format(minutes),
-			otp=otp,
-			ignore=_(
-				"If you didn't request this, you can safely ignore this email. Your password won't be changed."
-			),
-		),
-	)
 
 
 @route(
@@ -984,28 +791,7 @@ def _deliver_reset_by_email(user: str, login_email: str) -> None:
 @rate_limit(limit=10, seconds=3600)
 @rate_limit(key="usr", limit=3, seconds=3600, ip_based=False)
 def forgot_password(usr: str):
-	"""Start a reset over whichever channel the account actually has.
-
-	One endpoint, two deliveries. An account with a login email gets a numeric
-	code by email; a phone-only account gets the same code by SMS, because on
-	this schema Frappe would otherwise mail to a synthetic address with no
-	mailbox behind it. The caller does not choose, and is not told which
-	happened, so the client shows the same code-entry screen without the server
-	confirming that an account exists.
-
-	Every path returns the same message and the same status. Frappe's own
-	`reset_password` is careful about this (user/user.py:1150-1152) and so is
-	this: an unknown identifier, a disabled account, a site with no SMS gateway
-	and a successful send are indistinguishable *in the response*.
-
-	They are not indistinguishable in timing, and this deliberately does not try
-	to be. The three paths cost wildly different amounts — a synchronous
-	`sendmail`, a pbkdf2 hash, an immediate return — and flattening that would
-	mean padding every request to the slowest one, which hands an attacker a
-	cheap way to tie up workers. The rate limit on this endpoint is the control that makes
-	the remaining timing signal impractical to harvest; it is not zero, and
-	should not be described as such.
-	"""
+	"""Start a reset by email code, or by SMS code for a phone-only account. See docs/ARCHITECTURE.md."""
 	user = _resolve_login_identifier(usr)
 
 	if user:
@@ -1013,80 +799,69 @@ def forgot_password(usr: str):
 			"User", user, [LOGIN_EMAIL_FIELD, "mobile_no", "enabled"]
 		)
 
-		if enabled:
-			if login_email:
-				_deliver_reset_by_email(user, login_email)
-			elif mobile_no:
-				_deliver_reset_by_sms(user, mobile_no)
+		if enabled and (login_email or mobile_no):
+			otp = None
+			# `_send_sms` does not fail when it has nowhere to send: with no gateway URL it calls
+			# `msgprint` and returns normally (sms_settings.py:112). Without this check a
+			# phone-only reset would report success, record nothing and deliver nothing. It is
+			# logged, not raised: the caller must not learn that this account was the phone-only
+			# kind, nor tell a misconfigured site from an address that has no account.
+			if (
+				login_email
+				or frappe.get_hooks("send_sms")
+				or frappe.db.get_single_value("SMS Settings", "sms_gateway_url")
+			):
+				otp = _issue_reset_otp(user)
+			else:
+				frappe.logger().error(
+					"Password reset requested for a phone-only account but no SMS gateway is configured; "
+					"no code was sent."
+				)
+
+			minutes = settings.password_reset_otp_ttl() // 60
+			if otp and login_email:
+				# Frappe would address its own reset mail to `User.email`, which on this schema is
+				# always the synthetic `@id.openagrinet.internal` address with no mailbox behind
+				# it, so the code goes to `login_email` directly. The user types it back with
+				# their identifier on the reset screen, the same as the SMS code.
+				frappe.sendmail(
+					recipients=[login_email],
+					subject=_("Your password reset code"),
+					message=(
+						"<h2>{title}</h2>"
+						"<p>{intro}</p>"
+						'<p style="font-size:28px;font-weight:700;letter-spacing:6px">{otp}</p>'
+						"<p>{ignore}</p>"
+					).format(
+						title=_("Reset your password"),
+						intro=_("Enter this code on the reset page. It expires in {0} minutes.").format(
+							minutes
+						),
+						otp=otp,
+						ignore=_(
+							"If you didn't request this, you can safely ignore this email. "
+							"Your password won't be changed."
+						),
+					),
+				)
+			elif otp:
+				from frappe.core.doctype.sms_settings.sms_settings import _send_sms
+
+				# Queued so a slow gateway cannot hold a worker or change the response time;
+				# after commit so a rolled-back request never sends a code it did not store.
+				frappe.enqueue(
+					_send_sms,
+					queue="short",
+					enqueue_after_commit=True,
+					receiver_list=[mobile_no],
+					msg=_("{0} is your password reset code. It expires in {1} minutes.").format(otp, minutes),
+					success_msg=False,
+				)
 
 		# Explicit commit to ensure the reset key and any queued mail are stored
 		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
 
 	return success_response(message=_("If that account exists, reset instructions have been sent."))
-
-
-def _verify_password_reset_otp(user: str, otp: str) -> bool:
-	"""Check a submitted code, spending one of its allowed attempts.
-
-	The code is destroyed on success and on exhausting the attempt budget, so a
-	given code can be used once and guessed at only a bounded number of times.
-	Burning it at the cap rather than merely refusing the attempt is what stops
-	an attacker from working through the keyspace: without it, six digits and an
-	unlimited retry loop is not a control at all.
-	"""
-	# `expires=True` on both reads. Without it `get_value` memoises into
-	# frappe.local (redis_wrapper.py:79-85), and for a key that is meant to
-	# expire that means a long-running request could still be served a code
-	# Redis has already dropped.
-	stored = frappe.cache.get_value(_otp_cache_key(user), expires=True)
-	if not stored:
-		return False
-
-	# Atomic increment, recorded before the comparison: concurrent guesses each
-	# get a distinct count, and a guess still counts if verification raises or
-	# the request dies partway through.
-	attempts = incr_counter(_otp_attempts_cache_key(user), settings.password_reset_otp_ttl())
-	if attempts > settings.password_reset_otp_max_attempts():
-		frappe.cache.delete_value(_otp_cache_key(user))
-		frappe.cache.delete_value(_otp_attempts_cache_key(user))
-		return False
-
-	if not passlibctx.verify(otp, stored):
-		return False
-
-	frappe.cache.delete_value(_otp_cache_key(user))
-	frappe.cache.delete_value(_otp_attempts_cache_key(user))
-	return True
-
-
-def _mint_reset_key(user: str) -> str:
-	"""Issue a reset key for someone who has already proved themselves by OTP.
-
-	Converges the SMS path onto the emailed-link path instead of writing the
-	password directly. Both channels then run the same `update_password` and get
-	the same bookkeeping — strength test, `logout_on_password_reset` handling,
-	`last_password_reset_date`, key clearing — rather than a second
-	implementation that would drift the first time Frappe changed any of it.
-
-	Mirrors `User._reset_password` (user/user.py:490-493): the column stores a
-	SHA-256 of the key, and the expiry check reads
-	`last_reset_password_key_generated_on`, so both are written here too.
-	"""
-	from frappe.utils.data import sha256_hash
-
-	key = frappe.generate_hash()
-
-	frappe.db.set_value(
-		"User",
-		user,
-		{
-			"reset_password_key": sha256_hash(key),
-			"last_reset_password_key_generated_on": frappe.utils.now_datetime(),
-		},
-		update_modified=False,
-	)
-
-	return key
 
 
 @route(
@@ -1104,14 +879,7 @@ def _mint_reset_key(user: str) -> str:
 @validate_request(ResetPasswordSchema)
 @handle_api_errors
 def reset_password(new_password: str, key: str | None = None, usr: str | None = None, otp: str | None = None):
-	"""Complete a reset from either channel, and revoke live sessions.
-
-	Takes the `key` from an emailed link, or `usr` plus the `otp` texted to a
-	phone-only account. The schema guarantees exactly one of the two arrived. The
-	OTP path exchanges a verified code for a freshly minted key and then follows
-	the identical path, so there is only one place where a password is actually
-	changed.
-	"""
+	"""Complete a reset from either channel (emailed `key`, or `usr` + `otp`), and revoke live sessions."""
 	from frappe.core.doctype.user.user import update_password as frappe_update_password
 	from frappe.utils.data import sha256_hash
 
@@ -1120,13 +888,46 @@ def reset_password(new_password: str, key: str | None = None, usr: str | None = 
 
 		resolved = _resolve_login_identifier(usr)
 
-		if not resolved or not _verify_password_reset_otp(resolved, otp):
+		# A code can be used once and guessed at only a bounded number of times: it is destroyed
+		# on success and on exhausting the attempt budget. Burning it at the cap, rather than
+		# merely refusing the attempt, is what stops an attacker working through a six-digit
+		# keyspace. `expires=True` on the read, or `get_value` memoises into frappe.local
+		# (redis_wrapper.py:79-85) and a long-running request could be served a code Redis
+		# has already dropped.
+		verified = False
+		stored = frappe.cache.get_value(_otp_cache_key(resolved), expires=True) if resolved else None
+		if stored:
+			# Atomic increment, recorded before the comparison: concurrent guesses each get a
+			# distinct count, and a guess still counts if the request dies partway through.
+			attempts = incr_counter(_otp_attempts_cache_key(resolved), settings.password_reset_otp_ttl())
+			exhausted = attempts > settings.password_reset_otp_max_attempts()
+			if exhausted or passlibctx.verify(otp, stored):
+				frappe.cache.delete_value(_otp_cache_key(resolved))
+				frappe.cache.delete_value(_otp_attempts_cache_key(resolved))
+				verified = not exhausted
+
+		if not verified:
 			# One message for an unknown identifier, a wrong code, an expired code
 			# and an exhausted one. Distinguishing them would tell an attacker
 			# which half of the pair to keep working on.
 			raise frappe.AuthenticationError(_("Invalid or expired reset code"))
 
-		key = _mint_reset_key(resolved)
+		# Converges the SMS path onto the emailed-link path instead of writing the password
+		# directly, so both channels run the same `update_password` and get the same
+		# bookkeeping (strength test, `logout_on_password_reset`, `last_password_reset_date`,
+		# key clearing). Mirrors `User._reset_password` (user/user.py:490-493): the column
+		# stores a SHA-256 of the key and the expiry check reads
+		# `last_reset_password_key_generated_on`, so both are written.
+		key = frappe.generate_hash()
+		frappe.db.set_value(
+			"User",
+			resolved,
+			{
+				"reset_password_key": sha256_hash(key),
+				"last_reset_password_key_generated_on": frappe.utils.now_datetime(),
+			},
+			update_modified=False,
+		)
 
 	# Resolved before the update, not after: update_password clears the key on
 	# success, so looking it up afterwards would always miss and silently skip
@@ -1184,21 +985,6 @@ def collect_profiles(user_doc, roles: list[str]) -> dict:
 	return profiles
 
 
-def _session_login_option() -> dict:
-	"""Which login option the request's token came through, and its IAM cookie prefix.
-
-	Lets a UI pick up a session it did not start: someone signed in through
-	another OpenG2P UI arrives with IAM cookies only. The middleware finds the
-	option by the token's issuer; the UI stores what this returns as if the user
-	had clicked that option's button. Our own tokens are the `local` option.
-	"""
-	key = getattr(frappe.local, "oan_auth_login_option", None)
-	service = settings.iam_service(key) if key else None
-	if service is None:
-		return {"login_option": settings.LOCAL_LOGIN_KEY, "cookie_prefix": None}
-	return {"login_option": service.key, "cookie_prefix": service.cookie_prefix}
-
-
 @route(
 	"/me",
 	methods=("GET",),
@@ -1207,18 +993,7 @@ def _session_login_option() -> dict:
 )
 @handle_api_errors
 def get_me():
-	"""Introspect the current authenticated user and profiles.
-
-	Protected by bearer token: callers must be authenticated.
-
-	Broadcasts the `on_user_profile` hook across installed apps to collect
-	app-specific profile attributes under namespaced keys: `data.profiles[namespace]`.
-
-	Hook contract:
-	    def hook_handler(user_doc, roles: list[str]) -> tuple[str, dict | None]:
-	        # Must return (namespace: str, profile_data: dict | None)
-	        return "my_namespace", {...}
-	"""
+	"""Introspect the current user and collect each app's `on_user_profile` data under `data.profiles`."""
 	if not frappe.session.user or frappe.session.user == "Guest":
 		raise frappe.AuthenticationError(_("Authentication required"))
 
@@ -1226,6 +1001,11 @@ def get_me():
 	login_email = getattr(user_doc, LOGIN_EMAIL_FIELD, None)
 	roles = tokens.resolve_roles(user_doc.name)
 	phone_cc, phone_nat = split_phone_number(user_doc.mobile_no)
+
+	# The option the token came through, so a UI can pick up a session it did not start.
+	# Our own tokens are the `local` option.
+	option_key = getattr(frappe.local, "oan_auth_login_option", None)
+	option = settings.iam_service(option_key) if option_key else None
 
 	data = {
 		"user": user_doc.name,
@@ -1237,7 +1017,8 @@ def get_me():
 		"birth_date": user_doc.birth_date.isoformat() if user_doc.birth_date else None,
 		"gender": user_doc.gender or None,
 		"roles": roles,
-		**_session_login_option(),
+		"login_option": option.key if option else settings.LOCAL_LOGIN_KEY,
+		"cookie_prefix": option.cookie_prefix if option else None,
 	}
 
 	profiles = collect_profiles(user_doc, roles)
@@ -1298,16 +1079,7 @@ def get_health():
 )
 @handle_api_errors
 def get_metadata():
-	"""Aggregate public dropdown and reference metadata across installed apps.
-
-	Broadcasts the `on_metadata` hook across installed apps.
-	Subscribers return a tuple: (namespace: str, metadata_dict: dict).
-
-	Hook contract:
-	    def hook_handler() -> tuple[str, dict | None]:
-	        # Must return (namespace: str, metadata: dict | None)
-	        return "my_namespace", {...}
-	"""
+	"""Aggregate public dropdown and reference metadata from the `on_metadata` hook of installed apps."""
 	data = {
 		"auth": {
 			"self_registerable_roles": settings.self_registerable_roles(),
@@ -1343,15 +1115,7 @@ def get_metadata():
 
 
 def _iam_error(exc: Exception):
-	"""Error envelope for an IAM that is down (503) or answered unusably (502).
-
-	For an unusable answer (`IAMBadResponseError`), IAM's body goes to the caller
-	as sent in `details["upstream"]`. An IAM that is down or unreachable gets a fixed message.
-
-	Returned rather than raised: `handle_api_errors` writes an Error Log row for
-	every 5xx it catches, and these endpoints are guest-reachable. iam_tokens
-	already logs each failure once per window.
-	"""
+	"""Error envelope for an IAM that is down (503) or answered unusably (502). Returned, not raised."""
 	details = None
 	if isinstance(exc, iam_tokens.IAMUnavailableError):
 		status, code, message = 503, "SERVICE_UNAVAILABLE", _("Identity service unavailable")
@@ -1386,25 +1150,6 @@ def _relay_set_cookies(set_cookies: list[str]) -> None:
 		frappe.local.response_headers.add("Set-Cookie", header)
 
 
-def _enabled_iam_service(key: str | None = None):
-	"""The enabled IAM login option `key`, or a 400. The same answer for unknown, disabled and `local`.
-
-	If `key` is None, empty, or 'default', defaults to the single enabled IAM option if only one exists.
-	"""
-	if not key or key == "default":
-		iam_options = [s for s in settings.iam_services() if s.key != settings.LOCAL_LOGIN_KEY]
-		if len(iam_options) == 1:
-			return iam_options[0]
-		if not iam_options:
-			frappe.throw(_("No identity provider login option is enabled."), frappe.ValidationError)
-		frappe.throw(_("Multiple login options exist; 'key' is required."), frappe.ValidationError)
-
-	service = settings.iam_service(key)
-	if service is None:
-		frappe.throw(_("Unknown login option."), frappe.ValidationError)
-	return service
-
-
 @route(
 	"/iam/providers",
 	methods=("GET",),
@@ -1435,13 +1180,21 @@ def get_iam_providers():
 @handle_api_errors
 @rate_limit(limit=30, seconds=60)
 def iam_login(return_url: str, key: str | None = None):
-	"""Start login option `key` at its IAM, after checking `return_url`.
-
-	IAM redirects the browser to whatever `redirect_uri` it is given, unchecked.
-	Which consumers may call this is decided at the gateway, so only the shape
-	of `return_url` is checked here.
-	"""
-	service = _enabled_iam_service(key)
+	"""Start login option `key` at its IAM, after checking the shape of `return_url`."""
+	# `key` empty or 'default' means the single enabled IAM option. Unknown, disabled and
+	# `local` all answer the same 400.
+	if not key or key == "default":
+		iam_options = [s for s in settings.iam_services() if s.key != settings.LOCAL_LOGIN_KEY]
+		if len(iam_options) == 1:
+			service = iam_options[0]
+		elif not iam_options:
+			frappe.throw(_("No identity provider login option is enabled."), frappe.ValidationError)
+		else:
+			frappe.throw(_("Multiple login options exist; 'key' is required."), frappe.ValidationError)
+	else:
+		service = settings.iam_service(key)
+		if service is None:
+			frappe.throw(_("Unknown login option."), frappe.ValidationError)
 
 	if iam_tokens.origin_of(return_url) is None:
 		frappe.throw(_("return_url is not allowed for this login option."), frappe.ValidationError)
@@ -1457,12 +1210,7 @@ def iam_login(return_url: str, key: str | None = None):
 
 
 def _iam_service_for_session(access_token: str):
-	"""The enabled login option whose IAM owns `access_token`'s session, else 400 or 401.
-
-	Routed by the unverified `iss`, the same rule the middleware uses. Safe: a
-	forged `iss` only picks which configured IAM receives the caller's own
-	cookies, and that IAM checks the session. No IAM is called for a refusal.
-	"""
+	"""The enabled login option whose IAM owns `access_token`'s session, picked by its unverified `iss`."""
 	issuer = iam_tokens.peek_issuer(access_token)
 	if issuer is not None and issuer == settings.issuer():
 		frappe.throw(
@@ -1472,57 +1220,3 @@ def _iam_service_for_session(access_token: str):
 		return iam_tokens.service_for_token(access_token)
 	except tokens.TokenError as exc:
 		raise frappe.AuthenticationError(_("Invalid token")) from exc
-
-
-def _iam_logout(service):
-	"""End the IAM session and, server-to-server, the identity provider session.
-
-	Does what IAM's browser logout redirect would, so the user stays on the page:
-	IAM deletes its refresh token and answers with cookie-clearing `Set-Cookie`
-	headers, relayed here, and a redirect to the provider's
-	`end_session_endpoint`, called here. If that call fails, its URL is returned
-	for the browser to follow instead.
-	"""
-	try:
-		set_cookies, logout_url = iam_tokens.logout(service, _iam_session_cookies(service))
-	except (iam_tokens.IAMUnavailableError, iam_tokens.IAMBadResponseError) as exc:
-		return _iam_error(exc)
-
-	_relay_set_cookies(set_cookies)
-
-	data = {"logged_out": True, "provider_logout": False}
-	if logout_url:
-		if iam_tokens.end_provider_session(logout_url, service):
-			data["provider_logout"] = True
-		else:
-			data["logout_url"] = logout_url
-	return success_response(data=data)
-
-
-def _iam_refresh(service):
-	"""Have the option's IAM refresh the browser's session, and relay its new cookies.
-
-	This app cannot refresh an IAM token; IAM refreshes from its own session
-	cookie. Proxying the call keeps IAM's URL out of the UI.
-	"""
-	cookies = _iam_session_cookies(service)
-	session_cookie = iam_tokens.cookie_name(iam_tokens.SESSION_COOKIE, service.cookie_prefix)
-	if session_cookie not in cookies:
-		# No IAM session to refresh: answer without calling IAM.
-		raise frappe.AuthenticationError(_("No session to refresh."))
-
-	try:
-		ok, set_cookies = iam_tokens.refresh(service, cookies)
-	except (iam_tokens.IAMUnavailableError, iam_tokens.IAMBadResponseError) as exc:
-		return _iam_error(exc)
-
-	# Relayed on failure too: IAM may clear its cookies when the session is gone.
-	_relay_set_cookies(set_cookies)
-	if not ok:
-		frappe.response["http_status_code"] = 401
-		frappe.local.message_log = []
-		return error_response(_("Session expired. Sign in again."), "AUTHENTICATION_ERROR")
-
-	access_cookie = iam_tokens.cookie_name(iam_tokens.ACCESS_COOKIE, service.cookie_prefix)
-	refreshed = any(h.split("=", 1)[0].strip() == access_cookie for h in set_cookies)
-	return success_response(data={"refreshed": refreshed})

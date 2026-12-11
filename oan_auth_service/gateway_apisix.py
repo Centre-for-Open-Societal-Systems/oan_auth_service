@@ -1,22 +1,6 @@
-"""Build an ADC (APISIX Declarative CLI) config from an OpenAPI spec.
+"""Build an ADC (APISIX Declarative CLI) config from an OpenAPI spec, shared by every app behind APISIX.
 
-Shared by every Frappe app that fronts its REST API with APISIX (oan_grievance_service,
-oan_a2c). Each app keeps its own throttling tiers and its own `(method, path) -> tier`
-table, and calls `build_document` with them. The output is `adc.yaml`, which
-`adc lint|validate|diff|sync` apply to an APISIX running in etcd mode, and the app's
-Ingress Controller chart (`write_helm_templates`).
-
-oan_auth_service is a library installed into each app's bench, not a service of its own,
-so it has no gateway config. Its endpoints are served by every bench that installs it,
-and each app adds them to its own config with `with_auth_routes`.
-
-Routes are grouped by policy, not by URL: one route per (tier, auth, method), carrying
-every path of that group in `uris`. A path is added to the gateway by assigning it a tier.
-
-ADC has no plugin_config entity and no env-var substitution, so each route carries its
-tier's plugins inline, and environment-specific values (upstream address, CORS origins,
-Redis host) are read from the environment when the file is generated, and have no
-defaults: a missing variable stops the generator rather than shipping a development value.
+See docs/ARCHITECTURE.md, OpenAPI and gateway generation.
 """
 
 import copy
@@ -54,12 +38,7 @@ def cli(main) -> None:
 
 
 def env(name: str, default: str | None = None) -> str:
-	"""Deployment-specific value from the environment.
-
-	There is no development fallback: a missing or empty variable raises. Pass a
-	`default` only for a value that is a real default in every environment (such as an
-	empty cookie prefix), never for an address, origin or port.
-	"""
+	"""Deployment-specific value from the environment. A missing or empty variable raises."""
 	value = os.environ.get(name)
 	if value:
 		return value
@@ -353,25 +332,7 @@ def build_document(
 	gateway_jwt: bool = False,
 	hosts: list[str] | None = None,
 ) -> dict[str, Any]:
-	"""Assemble the adc.yaml document for one app.
-
-	Everything carries the label `app: <app>`, so `adc sync --label-selector app=<app>`
-	touches only this app's resources and several apps can share one APISIX.
-
-	`gateway_jwt=False` (default): the gateway rate-limits, caps bodies and handles CORS,
-	but does not verify tokens. Bearer routes are passed to Frappe, whose `auth_hooks`
-	middleware accepts both oan_auth_service tokens and OpenG2P IAM tokens. `True` adds
-	`jwt-auth` on bearer routes, which only accepts tokens from the `consumers` given.
-
-	`hosts` restricts the app's routes to those Host headers, so several apps with the
-	same `/v1/auth/*` paths can share one APISIX. Without it the routes match any host.
-
-	Each route carries its tier's limit-count and counts on its own: a tier's limit applies per
-	(tier, auth, method) route, not to the tier as a whole.
-
-	Route paths come from the public spec (`/v1/...`), the only spelling the gateway
-	serves. A service-level `proxy-rewrite` sends them to Frappe as `/api/v1/...`.
-	"""
+	"""Assemble the adc.yaml document for one app, labelled `app: <app>`."""
 	labels = {"app": app}
 
 	groups: dict[tuple[str, str, str], list[str]] = {}
@@ -450,14 +411,7 @@ def service_plugins(
 	cors_origins: str | None = None,
 	cors: bool = True,
 ) -> dict[str, Any]:
-	"""Plugins applied to every route of the service: CORS and body cap. `request-id` and
-	`prometheus` are gateway-wide global rules, owned by the central gateway config
-	(oan-helm `environments/<env>/values/apisix.yaml`), not by the apps.
-
-	`cors=False` leaves CORS out, for a service called only by servers: CORS is a browser
-	mechanism, so it neither identifies nor restricts API-key consumers. The origin regex
-	is anchored here, so `https://app.example.com` cannot match `https://app.example.com.evil.net`.
-	"""
+	"""Plugins applied to every route of the service: CORS and the body cap."""
 	plugins: dict[str, Any] = {}
 	if cors:
 		plugins["cors"] = {
@@ -482,36 +436,7 @@ def socket_service(
 	site_name: str,
 	limit: dict[str, Any],
 ) -> dict[str, Any]:
-	"""The realtime service in front of Frappe's Node socket.io server (`bench socketio`).
-
-	Frappe's socket server knows two credentials: an `Authorization` header, or the desk
-	`sid` cookie. It forwards one of them to `frappe.realtime.get_user_info` on the host
-	named by the handshake's `Origin`, after checking that `Origin` and `Host` name the
-	same host. A browser cannot set headers on a WebSocket, and its session token is in a
-	cookie Frappe does not read, so the gateway does the translation:
-
-	- A native client sends `Authorization: Bearer`. It is passed on unchanged.
-	- A browser sends a session cookie. One route per entry in `session_cookies` copies
-	  that cookie into `Authorization: Bearer`. The entries are tried in order: a route
-	  matches only when no earlier entry's cookie is present.
-
-	Frappe still verifies the token: get_user_info runs through this app's auth_hooks.
-
-	The browser routes match only an `Origin` in `browser_origins`. A cookie is sent by
-	the browser on its own, so without this check any site could open a socket as the
-	signed-in user (cross-site WebSocket hijacking). Frappe's own Origin check cannot
-	do this, because the gateway replaces the Origin. Requests that match no route,
-	including a cookie from another origin, get a 404 from the gateway.
-
-	`Origin` is set to `frappe_web_origin`, never to a client value such as `$host`.
-	Node sends the token and its socket secret to that address, so a client-chosen
-	value would let anyone point that request at a server of their own. `Host` is set to
-	the same host, to pass Frappe's check. The `Cookie` header is always removed, so the
-	desk `sid` never reaches Node through the gateway.
-
-	Each `session_cookies` entry: `name` (route suffix), `cookie` (holds the token),
-	`require` (other cookies that must be present, optional).
-	"""
+	"""The realtime service in front of Frappe's Node socket.io server, with browser cookie-to-bearer routes."""
 	labels = {"app": app}
 	# Not `.hostname`, which lowercases and would mangle a `${SITE}` placeholder.
 	netloc = urlsplit(frappe_web_origin).netloc
@@ -751,14 +676,7 @@ def helm_render(text: str, values: dict[str, str], required: set[str], ints: set
 
 
 def helm_external(text: str, backends: list[tuple[str, str, str]], values: dict[str, str]) -> str:
-	"""Make each external-capable backend switch on its external host value.
-
-	Set (a non-empty list of hosts): the ApisixUpstream lists every host as a node, with
-	the app's optional `healthCheck` block copied from its values, and routes reference
-	that upstream by name, so APISIX balances across an app in another cluster. Unset: the
-	externalNodes block is dropped and routes keep `backends`, so the controller resolves
-	the in-cluster Service.
-	"""
+	"""Make each external-capable backend switch on its external host value."""
 	for name, port, host in backends:
 		cond = values[host.strip("${}")]
 		n, p, h = (re.escape(s) for s in (name, port, host))
@@ -803,16 +721,7 @@ def write_helm_templates(
 	required: set[str],
 	ints: set[str],
 ) -> None:
-	"""The ADC document as APISIX Ingress Controller resources, in Helm template form.
-
-	One ApisixRoute per ADC service, one ApisixUpstream per backend Service carrying the
-	service's upstream settings (rewritten Host, timeouts, retries), and one
-	ApisixConsumer per consumer, except the SHARED_CONSUMERS. `backends` maps each ADC service name to the
-	`(service name, port)` placeholders of its Kubernetes Service, plus optionally an
-	external host placeholder for a gateway in another cluster (see helm_external).
-	`values` maps the app's own placeholders to `.Values` paths, on top of
-	HELM_COMMON_VALUES.
-	"""
+	"""The ADC document as APISIX Ingress Controller resources, in Helm template form."""
 	labels = {"app": app}
 	routes, upstreams, external = [], [], []
 	for service in doc["services"]:

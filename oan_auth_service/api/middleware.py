@@ -1,42 +1,6 @@
-"""Per-path authentication bound to Frappe's auth_hooks.
+"""Per-path authentication bound to Frappe's `auth_hooks`: one scheme per path (`jwt`, `api_key`, `public`).
 
-One hook serves every consuming app. Each app registers the API namespace it
-owns, and within it the paths that are public and the paths that take a Frappe
-API key; every other path in the namespace takes a JWT. The middleware matches
-the incoming path against that registry and leaves anything unregistered —
-desk, standard Frappe APIs — to Frappe's own auth.
-
-Registration keeps this app free of any knowledge of its consumers, which is
-what lets it be shared without becoming a dependency in both directions.
-
-ONE SCHEME PER PATH. Each kind of path accepts exactly one way in:
-
-    jwt      Bearer JWT (ours or an IAM token), or an IAM access cookie.
-             `token`/`Basic` credentials and desk `sid` sessions are refused.
-    api_key  A session Frappe set from `Authorization: token <key>:<secret>`,
-             optionally holding one of the path's roles. Anything else is refused.
-    public   Nothing required.
-
-A path may take both `jwt` and `api_key`, as a transition for callers moving
-from API keys to JWTs: an `Authorization: token` header goes the API-key way,
-anything else the JWT way. Prefer one scheme; see api/router.py.
-
-ORDERING. `validate_auth_via_hooks` runs last in Frappe's `validate_auth`
-(frappe/auth.py:639), after OAuth and after API-key auth, and a desk `sid`
-cookie sets the session user even earlier. So by the time this runs, Frappe may
-already have set a user. On a JWT path that session is not trusted: the checks
-that come with a JWT (the consumer's `revocation_check`, `must_change_password`,
-the `scope` re-check) would otherwise be skipped by anyone holding an API key
-or a desk session. On an API-key path it is the credential, and the header
-scheme proves where it came from: a `sid` cookie sets the user too.
-
-THE BEARER COLLISION. Frappe's `validate_oauth` claims the `Bearer` scheme and
-runs first (auth.py:637). It looks our token up in `OAuth Bearer Token`, misses,
-and swallows the resulting error. The net effect is one wasted query per
-authenticated request and no incorrect behaviour — it works, but by accident
-rather than by design. Documented here because the accident is load-bearing: if
-Frappe ever makes that path throw instead of swallow, this breaks, and the fix
-is a distinct Authorization scheme rather than a patch to the exception handling.
+See docs/ARCHITECTURE.md, Authentication middleware.
 """
 
 import hmac
@@ -107,29 +71,9 @@ def register_namespace(
 	api_key_paths: dict[str, list[str]] | list[str] | None = None,
 	jwt_or_api_key_paths: dict[str, list[str]] | list[str] | None = None,
 ):
-	"""Declare an API namespace whose paths this middleware authenticates.
+	"""Declare an API namespace this middleware authenticates, with its public, API-key and mixed paths.
 
-	prefix           e.g. "/api/method/grievance_backend." or "/api/v1/grievance"
-	exempt_paths     public paths, reachable with no credentials (login, refresh)
-	api_key_paths    paths that take only a Frappe API key (`Authorization: token
-	                 <key>:<secret>`), e.g. partner webhooks behind the gateway. A
-	                 dict maps each path to roles of which the key's user must hold
-	                 one; a list requires none
-	jwt_or_api_key_paths
-	                 paths that take a JWT or an API key, the roles applying to the
-	                 API key. Transitional, for callers moving to JWTs
-	revocation_check optional callable(user) -> str | None; a returned string is
-	                 the rejection reason. Lets a consumer invalidate live tokens
-	                 on its own conditions without this app knowing the rule.
-
-	Every other path under `prefix` takes a JWT. Paths are exact or carry
-	`<param>` / `{param}` segments. A path registered as both public and API-key
-	raises: one scheme per path.
-
-	Call from the consumer's `after_app_install`/module import — anywhere that
-	runs in every worker process. The registry is per-process in-memory state,
-	so registering inside a request handler would protect only the worker that
-	happened to serve that request.
+	Every other path under `prefix` takes a JWT. Call it in every worker. See docs/ARCHITECTURE.md.
 	"""
 	if not (prefix.startswith("/api/") or prefix == "/api"):
 		raise ValueError(
@@ -234,33 +178,8 @@ _bearer_token = bearer_token
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
-def _cookie_session_token(request) -> tuple[str | None, str]:
-	"""The access token from an IAM access cookie, and that cookie's prefix.
-
-	Used when there is no Authorization header. Each enabled login option's
-	`cookie_prefix` is tried in `sort_order`, and the first access cookie found
-	wins. A browser logged in to two options sends both; the token's `iss`
-	still decides which IAM checks it, so the wrong IAM is never asked, but
-	the request is treated as the first option's identity. Bearer avoids this.
-	"""
-	prefixes = dict.fromkeys(
-		s.cookie_prefix for s in settings.iam_services() if s.key != settings.LOCAL_LOGIN_KEY
-	)
-	for prefix in prefixes:
-		token = request.cookies.get(iam_tokens.cookie_name(iam_tokens.ACCESS_COOKIE, prefix))
-		if token:
-			return token, prefix
-	return None, ""
-
-
 def _check_csrf(request, prefix: str) -> None:
-	"""Double-submit check for cookie-authenticated, state-changing requests.
-
-	A browser attaches cookies by itself, so a cookie alone proves nothing about
-	who made the request. IAM's CSRF token is readable by the page but not by
-	another site: the header must repeat the cookie. Bearer requests are exempt,
-	nothing attaches an Authorization header automatically.
-	"""
+	"""Double-submit CSRF check for cookie-authenticated, state-changing requests. Bearer requests are exempt."""
 	if request.method in _SAFE_METHODS:
 		return
 	header = request.headers.get(iam_tokens.CSRF_HEADER) or ""
@@ -293,7 +212,18 @@ def validate_jwt_request(request=None):
 		# an API-key path, anything else must be a JWT.
 		kind = AUTH_API_KEY if _auth_scheme() == "token" else AUTH_JWT
 	if kind == AUTH_API_KEY:
-		_require_api_key_session(roles)
+		# Frappe validated the key and secret before this hook ran. The scheme check matters
+		# because a desk `sid` cookie also sets the session user. When the path names roles,
+		# the key's user must hold one, so a key belonging to a person cannot reach a
+		# partner route.
+		user = _session_user()
+		if _auth_scheme() != "token" or not user:
+			_reject("API key required")
+		if roles and not set(roles) & set(frappe.get_roles(user)):
+			_reject(f"API key user {user} holds none of {sorted(roles)}")
+		frappe.local.oan_auth_claims = None
+		frappe.local.oan_auth_issuer_kind = AUTH_API_KEY
+		frappe.local.oan_auth_login_option = None
 		return
 
 	is_exempt = kind == AUTH_PUBLIC
@@ -317,7 +247,18 @@ def validate_jwt_request(request=None):
 		_authenticate_token(token, config)
 		return
 
-	token, prefix = _cookie_session_token(request)
+	# No Authorization header: the first enabled login option (in `sort_order`) with an access
+	# cookie wins. A browser logged in to two options sends both; the token's `iss` still
+	# decides which IAM checks it, but the request is treated as the first option's identity.
+	# Bearer avoids this.
+	token, prefix = None, ""
+	for cookie_prefix in dict.fromkeys(
+		s.cookie_prefix for s in settings.iam_services() if s.key != settings.LOCAL_LOGIN_KEY
+	):
+		token = request.cookies.get(iam_tokens.cookie_name(iam_tokens.ACCESS_COOKIE, cookie_prefix))
+		if token:
+			prefix = cookie_prefix
+			break
 	if not token:
 		if is_exempt:
 			return
@@ -342,24 +283,6 @@ def validate_jwt_request(request=None):
 		frappe.local.response.pop("message", None)
 	finally:
 		frappe.flags.oan_quiet_reject = False
-
-
-def _require_api_key_session(roles: tuple) -> None:
-	"""Accept only a session Frappe set from `Authorization: token <key>:<secret>`.
-
-	Frappe validated the key and secret before this hook ran. The scheme check
-	matters because a desk `sid` cookie also sets the session user. When the path
-	names roles, the key's user must hold one, so a key belonging to a person
-	cannot reach a partner route.
-	"""
-	user = _session_user()
-	if _auth_scheme() != "token" or not user:
-		_reject("API key required")
-	if roles and not set(roles) & set(frappe.get_roles(user)):
-		_reject(f"API key user {user} holds none of {sorted(roles)}")
-	frappe.local.oan_auth_claims = None
-	frappe.local.oan_auth_issuer_kind = AUTH_API_KEY
-	frappe.local.oan_auth_login_option = None
 
 
 def _authenticate_token(token: str, config: dict) -> None:
@@ -412,8 +335,11 @@ def _authenticate_token(token: str, config: dict) -> None:
 			_reject(reason)
 
 	# IAM principals carry no `scope` claim of ours; their roles were just synced.
-	if not delegated:
-		_verify_scope_still_held(user, claims)
+	# Without the re-check the `scope` claim would be a frozen assertion from issuance time,
+	# and a consumer branching on it would act on a grant that has since been revoked.
+	scope = claims.get("scope")
+	if not delegated and scope and not set(scope).issubset(tokens.resolve_roles(user)):
+		_reject("Token scope is no longer valid")
 
 	form_dict = getattr(frappe.local, "form_dict", None)
 	# Deliberately sets the authenticated request user from validated JWT claims
@@ -431,12 +357,7 @@ def _authenticate_token(token: str, config: dict) -> None:
 
 
 def _provision_delegated_user(claims: dict, service, token: str) -> str:
-	"""Resolve or create the local user for an IAM principal, sync its roles and run login hooks.
-
-	On safe methods (GET, HEAD, OPTIONS) it commits, and only when a user was
-	created, roles changed or a hook reported a change: Frappe only commits
-	unsafe methods, so a GET would otherwise roll back the user it just created.
-	"""
+	"""Resolve or create the local user for an IAM principal, sync its roles and run the login hooks."""
 	try:
 		sub = claims.get("sub")
 		if not sub or not isinstance(sub, str):
@@ -465,13 +386,29 @@ def _provision_delegated_user(claims: dict, service, token: str) -> str:
 	hooks_done_key = None
 	if frappe.db.get_value("User", user, "enabled"):
 		changed = iam_users.sync_roles(user, claims, service) or created
-		hooks_done_key = _login_hooks_due(service, token)
-		if hooks_done_key:
+		# Hooks run once per token, not per request, until their done-key is set. A hook that
+		# fails leaves it unset, so it runs again on the next request.
+		hooks_done_key = f"oan_auth:login_hook_done:{service.key}:{iam_tokens.token_digest(token)}"
+		if frappe.cache.get_value(hooks_done_key):
+			hooks_done_key = None
+		else:
 			# Once per token, before the consumer hooks, so they see the person's details.
 			# `claims` is the cached identity and roles; the details come from the full principal.
 			principal = _full_principal(service, token)
 			changed = iam_users.sync_profile(user, principal) or changed
-			changed = _run_login_hooks(user, principal, service) or changed
+			try:
+				changed = iam_users.run_login_hooks(user, principal, service.key) or changed
+			except iam_users.LoginDenied as exc:
+				frappe.db.rollback()
+				frappe.local.response["message"] = exc.reason
+				frappe.logger("oan_auth_service").info("login denied by hook for %s: %s", user, exc.reason)
+				raise frappe.PermissionError(exc.reason)
+			except Exception:
+				# Already logged by run_login_hooks. Never grant: a broken hook must not
+				# let a user in without the check it exists for.
+				frappe.db.rollback()
+				frappe.local.response["message"] = _("Login could not be completed")
+				raise frappe.ServiceUnavailableError
 
 	safe = _is_safe_method()
 	if changed and safe:
@@ -497,13 +434,7 @@ def _provision_delegated_user(claims: dict, service, token: str) -> str:
 
 
 def _full_principal(service, token: str) -> dict:
-	"""The principal with the person's details, asked of IAM and the provider.
-
-	The hooks also need IAM's logged-in-user claims (email, names), so their input is
-	built here, once per token (the hooks' done-key). Reuses the in-request principal if
-	`get_principal` just fetched it on this request, and this function's own answer if it
-	already ran.
-	"""
+	"""The principal with the person's details, asked of IAM once per token and reused within the request."""
 	with_details = getattr(frappe.local, "_iam_details_principal", None)
 	if with_details is not None and token in with_details:
 		return with_details[token]
@@ -527,66 +458,13 @@ def _full_principal(service, token: str) -> dict:
 	return principal
 
 
-def _login_hooks_due(service, token: str) -> str | None:
-	"""The done-key for this token's login hooks, or None when they need not run.
-
-	Hooks run once per token, not per request: until their done-key is set. A
-	hook that fails leaves it unset, so it runs again on the next request.
-	"""
-	key = f"oan_auth:login_hook_done:{service.key}:{iam_tokens.token_digest(token)}"
-	return None if frappe.cache.get_value(key) else key
-
-
-def _run_login_hooks(user: str, claims: dict, service) -> bool:
-	"""Run the consumer login hooks. Any failure refuses the request with nothing committed."""
-	try:
-		return iam_users.run_login_hooks(user, claims, service.key)
-	except iam_users.LoginDenied as exc:
-		frappe.db.rollback()
-		frappe.local.response["message"] = exc.reason
-		frappe.logger("oan_auth_service").info("login denied by hook for %s: %s", user, exc.reason)
-		raise frappe.PermissionError(exc.reason)
-	except Exception:
-		# Already logged by run_login_hooks. Never grant: a broken hook must not
-		# let a user in without the check it exists for.
-		frappe.db.rollback()
-		frappe.local.response["message"] = _("Login could not be completed")
-		raise frappe.ServiceUnavailableError
-
-
 def _is_safe_method() -> bool:
 	request = getattr(frappe.local, "request", None)
 	return request is not None and request.method in ("GET", "HEAD", "OPTIONS")
 
 
-def _verify_scope_still_held(user: str, claims: dict) -> None:
-	"""Reject a scoped token naming a role the user has since lost.
-
-	Without this the `scope` claim would be a frozen assertion from issuance
-	time, and a consumer branching on it would act on a grant that has been
-	revoked. Re-checking against live roles is what makes the claim safe to
-	trust for the length of a request.
-	"""
-	scope = claims.get("scope")
-	if not scope:
-		return
-
-	held = set(tokens.resolve_roles(user))
-	if not set(scope).issubset(held):
-		_reject("Token scope is no longer valid")
-
-
 def _reject(reason: str):
-	"""Fail authentication with a uniform response.
-
-	`reason` is for the server-side log (the `security.auth_failure` event). The client gets
-	one undifferentiated 401 regardless: telling a caller whether their token was expired,
-	forged or revoked helps them work out which half of an attempt succeeded.
-
-	It used to write an Error Log row per refusal, a database write any caller could trigger at
-	will; the event carries the same reason without it. On an exempt path a cookie that fails a
-	check is "no credentials", not an attack, so that is INFO.
-	"""
+	"""Fail authentication with a uniform 401; `reason` goes to the `security.auth_failure` log only."""
 	frappe.local.response["message"] = _("Authentication failed")
 	frappe.local.oan_error_code = "AUTHENTICATION_ERROR"
 	auth_failure(reason, logging.INFO if frappe.flags.get("oan_quiet_reject") else logging.WARNING)

@@ -43,6 +43,7 @@ select = [
     "I",
     "UP",
     "B",
+    "C901",
     "RUF",
 ]
 ignore = [
@@ -66,6 +67,9 @@ ignore = [
     "UP040", # Use type aliases instead of type annotations
 ]
 typing-modules = ["frappe.types.DF"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
 
 [tool.ruff.format]
 quote-style = "double"

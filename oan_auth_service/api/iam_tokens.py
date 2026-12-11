@@ -1,28 +1,6 @@
-"""Client for the OpenG2P IAM services behind the login options.
+"""Client for the OpenG2P IAM services behind the login options: token validation, session refresh and logout.
 
-Each enabled `OAN IAM Service` row (see config/settings.py) names one IAM API
-(`base_url`), one of its identity providers (`provider_id`) and the exact
-issuer of that provider's tokens. This module does every call this app makes
-to IAM: validating a token, starting a login and logging out.
-
-Validation. The frontend logs in against IAM, which proxies whichever identity
-provider it is configured with (Keycloak, eSignet, ...). This app hands the
-bearer token to the IAM of the row whose `issuer` equals the token's `iss`,
-calls its `GET /auth/get_user_profile`, and gets back IAM's provider-neutral
-principal,
-
-    {"sub": ..., "name": ..., "client_roles": {"<application>": [roles]}}
-
-IAM does the signature, issuer and expiry checks. It accepts any issuer in its
-own `login_providers` table and skips `aud`, and the staff and agent IAMs
-share that table, so the strict issuer match here is what separates one login
-option's tokens from another's. A token whose issuer is on no enabled row
-never reaches an IAM.
-
-The principal is cached by row and token hash until the token's `exp`, so IAM
-is asked once per token rather than once per request. IAM itself accepts a
-token until `exp`, so the cache adds no revocation lag. The row lookup runs
-before the cache, so disabling a row cuts off its tokens on the next request.
+See docs/ARCHITECTURE.md, Delegated IAM login.
 """
 
 import hashlib
@@ -52,13 +30,7 @@ class IAMUnavailableError(Exception):
 
 
 class IAMBadResponseError(Exception):
-	"""IAM answered a login or logout call with something this app cannot use.
-
-	A 4xx or a malformed body means the row and the IAM disagree (wrong
-	`base_url` or `provider_id`), not that IAM is down: a 502, not a 503.
-
-	`upstream_status` and `upstream_body` hold IAM's answer.
-	"""
+	"""IAM answered with something this app cannot use (a 4xx or malformed body): a 502, not a 503."""
 
 	def __init__(self, detail: str = "", upstream_status: int | None = None, upstream_body=None):
 		super().__init__(detail)
@@ -77,16 +49,6 @@ def _log_once(cache_key: str, window: int, title: str, message: str) -> None:
 UPSTREAM_BODY_LIMIT = 2048
 
 
-def _upstream(response) -> tuple[int | None, object]:
-	"""IAM's status and body, as sent: parsed JSON when it parses, else its text cut to a safe length."""
-	if response is None:
-		return None, None
-	try:
-		return response.status_code, response.json()
-	except ValueError:
-		return response.status_code, (response.text or "")[:UPSTREAM_BODY_LIMIT]
-
-
 def _iam_unavailable(detail: str) -> IAMUnavailableError:
 	_log_once(
 		"oan_auth:iam_outage_logged", OUTAGE_LOG_WINDOW_SEC, "oan_auth_service: IAM unavailable", detail
@@ -101,7 +63,13 @@ def _iam_bad_response(service, detail: str, response=None) -> IAMBadResponseErro
 		"oan_auth_service: IAM bad response",
 		f"Login option {service.key!r}: {detail}",
 	)
-	return IAMBadResponseError(detail, *_upstream(response))
+	if response is None:
+		return IAMBadResponseError(detail, None, None)
+	# IAM's status and body as sent: parsed JSON when it parses, else its text cut to a safe length.
+	try:
+		return IAMBadResponseError(detail, response.status_code, response.json())
+	except ValueError:
+		return IAMBadResponseError(detail, response.status_code, (response.text or "")[:UPSTREAM_BODY_LIMIT])
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -129,13 +97,7 @@ def is_secure_url(url: str) -> bool:
 
 
 def origin_of(url: str) -> str | None:
-	"""`scheme://host[:port]` of an absolute http(s) URL, or None.
-
-	The default port is dropped, so `https://a.org:443/x` and `https://a.org`
-	have the same origin. URLs with credentials, whitespace, control
-	characters or backslashes get None: browsers and urllib disagree on where
-	such a URL's host ends, which is how open-redirect checks are bypassed.
-	"""
+	"""`scheme://host[:port]` of an absolute http(s) URL, or None for anything ambiguous or unsafe."""
 	if not isinstance(url, str) or any(c.isspace() or c == "\\" or ord(c) < 32 for c in url):
 		return None
 	try:
@@ -232,15 +194,7 @@ IAM_AUTHORITATIVE_CLAIMS = ("sub", "client_roles")
 
 
 def get_principal(token: str, service) -> dict:
-	"""The identity, roles and person's details `service`'s IAM gives for `token`, or raise
-	TokenError if it rejects it.
-
-	The token's own claims are the base; what `fetch_principal` returns is added to them but
-	never replaces a claim the token already carries, except `IAM_AUTHORITATIVE_CLAIMS`
-	(identity and roles), which are always IAM's. The token's claims are only trusted
-	after IAM has accepted the token (`fetch_principal` raises otherwise). The result is
-	cached until the token expires and exposed as `frappe.local.oan_auth_claims`.
-	"""
+	"""The identity, roles and details `service`'s IAM gives for `token`, or raise TokenError. Cached until `exp`."""
 	key = principal_cache_key(service, token)
 	principal = frappe.cache.get_value(key)
 	if principal:
@@ -308,7 +262,17 @@ def fetch_principal(token: str, service) -> dict:
 	if not principal.get("sub"):
 		raise TokenError("IAM principal has no sub")
 
-	_warn_if_no_application_roles(service, principal)
+	# A wrong `application` is silent otherwise: the token validates and carries no roles. Rows
+	# that rely on `default_roles` alone (eSignet) have no `application` and never warn.
+	if service.application and not (principal.get("client_roles") or {}).get(service.application):
+		_log_once(
+			f"oan_auth:iam_no_application_roles_logged:{service.key}",
+			3600,
+			"oan_auth_service: IAM token has no roles for application",
+			f"Login option {service.key!r}: a token of {principal.get('sub')!r} has no client_roles under "
+			f"application {service.application!r}. Check that application is the Keycloak client id the "
+			"roles are assigned under.",
+		)
 	return _with_userinfo(service, token, principal)
 
 
@@ -321,14 +285,7 @@ _USERINFO_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "PS256"]
 
 
 def with_logged_in_user(service, token: str, principal: dict) -> dict:
-	"""Add the claims of IAM's `/auth/get_logged_in_user` (email, given and family name) to `principal`.
-
-	IAM's `/auth/get_user_profile` drops them, so without this the account never
-	learns its login email. Asked only when the login hooks run (once per
-	token), not by `fetch_principal`, which also serves every cache miss. Best effort: an IAM without the route, or any
-	failure, leaves the principal as it was. The same rules as `_with_userinfo`
-	apply: the subject must match and reserved claims are never replaced.
-	"""
+	"""Add the claims of IAM's `/auth/get_logged_in_user` (email, names) to `principal`, best effort."""
 	try:
 		response = requests.get(
 			f"{service.base_url}/auth/get_logged_in_user",
@@ -347,16 +304,7 @@ def with_logged_in_user(service, token: str, principal: dict) -> dict:
 
 
 def _with_userinfo(service, token: str, principal: dict) -> dict:
-	"""Add the identity provider's userinfo claims to `principal`, for a row with a `userinfo_url`.
-
-	IAM's principal carries only the token's `sub`, `name` and roles. An eSignet
-	login keeps the person's details (phone number, birthdate, national id, ...)
-	at the provider's userinfo endpoint, which IAM does not ask. A Keycloak row
-	has them in the token already and leaves `userinfo_url` empty.
-
-	Best effort: any failure leaves the principal as IAM gave it, so a userinfo
-	outage never blocks a sign-in. The caller caches the result per token.
-	"""
+	"""Add the identity provider's userinfo claims to `principal`, for a row with a `userinfo_url`. Best effort."""
 	if not service.userinfo_url:
 		return principal
 	try:
@@ -385,15 +333,7 @@ def _with_userinfo(service, token: str, principal: dict) -> dict:
 
 
 def _fetch_userinfo(service, token: str) -> dict:
-	"""Call the provider's userinfo endpoint with the access token and return its claims.
-
-	A plain JSON answer is taken as it is. A signed (JWT) answer is checked
-	against the row's `jwks_url` when it has one. Without it the signature is
-	not checked: the answer came straight from the configured endpoint over
-	https (or loopback) in reply to the caller's own token, and the subject is
-	compared with the token's afterwards. That is for a provider that signs
-	userinfo with a key it does not publish (this eSignet).
-	"""
+	"""Call the provider's userinfo endpoint with the access token and return its claims."""
 	url = service.userinfo_url
 	if not is_secure_url(url):
 		raise TokenError("userinfo URL must use https")
@@ -427,27 +367,6 @@ def _fetch_userinfo(service, token: str) -> dict:
 	if not isinstance(claims, dict):
 		raise TokenError("userinfo is not an object")
 	return claims
-
-
-def _warn_if_no_application_roles(service, principal: dict) -> None:
-	"""Log a row whose `application` matches nothing in the token.
-
-	A wrong `application` is silent otherwise: the token validates and carries
-	no roles. Rows that rely on `default_roles` alone (eSignet) have no
-	`application` and never warn.
-	"""
-	if not service.application:
-		return
-	if (principal.get("client_roles") or {}).get(service.application):
-		return
-	_log_once(
-		f"oan_auth:iam_no_application_roles_logged:{service.key}",
-		3600,
-		"oan_auth_service: IAM token has no roles for application",
-		f"Login option {service.key!r}: a token of {principal.get('sub')!r} has no client_roles under "
-		f"application {service.application!r}. Check that application is the Keycloak client id the "
-		"roles are assigned under.",
-	)
 
 
 def start_login(service, return_url: str) -> str:
@@ -488,13 +407,7 @@ def start_login(service, return_url: str) -> str:
 
 
 def logout(service, cookies: dict[str, str]) -> tuple[list[str], str | None]:
-	"""Log out of `service`'s IAM with the browser's IAM `cookies`.
-
-	Returns IAM's `Set-Cookie` headers, which clear its cookies and must reach
-	the browser, and the identity provider logout URL IAM redirected to, if any.
-	IAM answering 401 (token expired, refresh failed) is not an error: there is
-	no IAM session left to end.
-	"""
+	"""Log out of `service`'s IAM with the browser's cookies; returns its `Set-Cookie` headers and the provider logout URL."""
 	try:
 		_require_https(service.base_url)
 	except TokenError as exc:
@@ -528,16 +441,7 @@ def logout(service, cookies: dict[str, str]) -> tuple[list[str], str | None]:
 
 
 def refresh(service, cookies: dict[str, str]) -> tuple[bool, list[str]]:
-	"""Refresh the browser's session at `service`'s IAM with its IAM `cookies`.
-
-	IAM has no refresh endpoint: its auth middleware refreshes an expired access
-	token on any authenticated route, from the session cookie, and answers with
-	new cookies. `GET /auth/get_user_profile` is the cheapest such route.
-
-	Returns whether IAM accepted the session, and its `Set-Cookie` headers,
-	which carry the new tokens (none when the access token was still valid)
-	and must reach the browser unchanged.
-	"""
+	"""Refresh the browser's session at `service`'s IAM; returns whether it was accepted and IAM's `Set-Cookie` headers."""
 	try:
 		_require_https(service.base_url)
 	except TokenError as exc:
@@ -566,12 +470,7 @@ def refresh(service, cookies: dict[str, str]) -> tuple[bool, list[str]]:
 
 
 def end_provider_session(logout_url: str, service) -> bool:
-	"""Call the identity provider's logout URL server-to-server. Whether it answered without error.
-
-	The URL is IAM's redirect to the provider's `end_session_endpoint` with
-	`id_token_hint`. It is called only over https (or loopback), since the
-	hint is the user's ID token.
-	"""
+	"""Call the identity provider's logout URL server-to-server, over https or loopback only."""
 	if not is_secure_url(logout_url):
 		return False
 	try:

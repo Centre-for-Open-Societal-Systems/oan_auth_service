@@ -1,39 +1,6 @@
-"""Resolution of the keys used to sign and verify access tokens.
+"""Resolution of the RS256 keys used to sign and verify access tokens, indexed by `kid` for rotation.
 
-Deliberately outside the versioned `api/v1/` namespace: `v1` versions the HTTP
-contract clients depend on, while key resolution is internal. Rotating a key
-must never require a new API version, and shipping `v2` endpoints must never
-force a re-keying.
-
-Tokens are signed RS256. Only this service holds a private key; every other
-party (Kong, sibling apps) verifies with the public half, published as a JWKS
-at `/api/v1/auth/keys`. Holding a verification key therefore no longer confers
-the ability to mint, which is what a shared HS256 secret got wrong.
-
-Keys are indexed by `kid` so rotation is possible: new tokens are signed with
-the key `jwt_current_kid` names, while every key still listed in
-`jwt_private_keys` is published and accepted on verification. A zero-downtime
-rotation is therefore: add the new kid, wait for verifiers to pick up the JWKS,
-point `jwt_current_kid` at it, then drop the old kid once the longest-lived
-access token has expired.
-
-Configuration (site_config.json):
-
-    "jwt_private_keys": {"v1": "keys/jwt_v1.pem", "v2": "keys/jwt_v2.pem"},
-    "jwt_current_kid": "v2"
-
-Each value is a path to an unencrypted PEM private key — relative paths resolve
-against the site directory — or the PEM text itself, for deployments that
-inject secrets through the environment rather than as files. Generate one with:
-
-    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out jwt_v1.pem
-
-The signing key is kept separate from `encryption_key` on purpose:
-`encryption_key` is Frappe's Fernet key for data at rest and must stay stable
-for the life of the site, whereas rotating a token-signing key is the response
-to a suspected leak and has to be cheap. One value serving both roles makes the
-cheap action inherit the expensive action's cost, which in practice means the
-rotation never happens.
+See docs/ARCHITECTURE.md, Signing keys.
 """
 
 import functools
@@ -86,26 +53,24 @@ def _key_sources() -> dict[str, str]:
 	return sources
 
 
-def _read_pem(source: str) -> bytes:
-	if source.lstrip().startswith(PEM_PREFIX):
-		return source.encode()
-
-	path = source if os.path.isabs(source) else frappe.get_site_path(source)
-	try:
-		with open(path, "rb") as f:  # nosemgrep
-			return f.read()
-	except OSError as e:
-		raise JWTKeyConfigurationError(f"Cannot read JWT private key at {path!r}: {e.strerror}")
-
-
 # Keyed on the configured source string, so a parse happens once per worker per
 # key rather than once per request. Rotation adds a new kid with a new source,
 # which misses the cache naturally; overwriting a PEM file in place under the
 # same kid is not rotation and needs a restart.
 @functools.lru_cache(maxsize=16)
 def _load_private_key(source: str) -> RSAPrivateKey:
+	if source.lstrip().startswith(PEM_PREFIX):
+		pem = source.encode()
+	else:
+		path = source if os.path.isabs(source) else frappe.get_site_path(source)
+		try:
+			with open(path, "rb") as f:  # nosemgrep
+				pem = f.read()
+		except OSError as e:
+			raise JWTKeyConfigurationError(f"Cannot read JWT private key at {path!r}: {e.strerror}")
+
 	try:
-		key = load_pem_private_key(_read_pem(source), password=None)
+		key = load_pem_private_key(pem, password=None)
 	except (ValueError, TypeError) as e:
 		raise JWTKeyConfigurationError(f"JWT private key is not an unencrypted PEM key: {e}")
 
