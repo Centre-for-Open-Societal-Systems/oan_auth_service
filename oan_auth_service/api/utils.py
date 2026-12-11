@@ -4,7 +4,6 @@ import inspect
 import json
 import math
 import re
-import uuid
 from functools import wraps
 from typing import Annotated, Any
 
@@ -13,9 +12,9 @@ import phonenumbers
 from frappe import _
 from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
+from werkzeug.wrappers import Response
 
 from oan_auth_service.api.field_errors import validation_codes, validation_details
-from oan_auth_service.api.jwt_keys import JWTKeyConfigurationError
 from oan_auth_service.api.operational_log import auth_failure
 
 
@@ -34,6 +33,7 @@ class PasswordChangeRequired(frappe.AuthenticationError):
 	"""
 
 	http_status_code = 403
+	error_code = "PASSWORD_CHANGE_REQUIRED"
 
 
 class UserNotActive(frappe.AuthenticationError):
@@ -47,6 +47,7 @@ class UserNotActive(frappe.AuthenticationError):
 	"""
 
 	http_status_code = 403
+	error_code = "USER_NOT_ACTIVE"
 
 
 class ResponseValidationError(Exception):
@@ -855,12 +856,21 @@ def _rollback():
 
 
 def handle_api_errors(func):
-	"""Decorator to wrap API methods with standardized error handling and JSON envelopes."""
+	"""Decorator to wrap API methods with standardized error handling and JSON envelopes.
+
+	An exception picks its own response the way Frappe's does: `http_status_code` sets
+	the status, `error_code` names the failure for clients that branch on it, and an
+	optional `details` dict ({field: message}) is returned in the envelope so a client
+	can show each message under its input. A returned `Response` is passed through
+	untouched."""
 
 	@wraps(func)
 	def wrapper(*args, **kwargs):
 		try:
 			res = func(*args, **kwargs)
+
+			if isinstance(res, Response):
+				return res
 
 			if getattr(frappe.local, "response", None) and frappe.local.response.get("type") == "download":
 				return res
@@ -882,89 +892,13 @@ def handle_api_errors(func):
 			resolved_meta = _resolve_version_meta(func, meta)
 			return _envelope_success(data=data, message=message, pagination=pagination, meta=resolved_meta)
 
-		except PydanticValidationError as e:
-			# Handled ahead of the generic path only because it carries a per-field
-			# `details` map no other exception has. (It subclasses ValueError, so it
-			# would otherwise resolve to 400 anyway.)
-			# 400 here must stay in step with `validate_request` — see its docstring
-			# for why this service uses 400 rather than 422.
-			# The request schema is known only when the handler is wrapped the other way
-			# round; otherwise labels are the field names spelled out.
-			errors = validation_details(e, getattr(func, "_request_schema", None))
-			_rollback()
-			frappe.local.message_log = []
-			frappe.response["http_status_code"] = 400
-			resolved_meta = _resolve_version_meta(func)
-			return error_response(
-				message=_("Validation failed"),
-				code="VALIDATION_ERROR",
-				details=errors,
-				meta=resolved_meta,
-				field_codes=validation_codes(e),
-			)
-
-		except ResponseValidationError as e:
-			# Handled ahead of the generic path so the per-field errors reach the
-			# log. They are deliberately not echoed: the caller cannot act on them
-			# and they describe this service's internals.
-			_rollback()
-			frappe.local.message_log = []
-			frappe.response["http_status_code"] = 500
-			frappe.log_error(
-				title=f"Response Validation Error | {func.__name__}",
-				message=json.dumps(
-					{
-						"request_id": getattr(frappe.local, "request_id", None),
-						"endpoint": e.endpoint,
-						"errors": e.errors,
-					},
-					indent=2,
-					default=str,
-				),
-			)
-			resolved_meta = _resolve_version_meta(func)
-			return error_response(_("An unexpected error occurred"), "INTERNAL_ERROR", meta=resolved_meta)
-
-		except JWTKeyConfigurationError as e:
-			# The one 5xx whose message is safe — and necessary — to show the caller:
-			# it means the deployment has no usable signing key, and masking it as a
-			# generic 500 sends operators hunting through logs for a config typo.
-			_rollback()
-			frappe.local.message_log = []
-			frappe.response["http_status_code"] = 500
-			frappe.log_error(title="JWT Key Configuration Error", message=str(e))
-			resolved_meta = _resolve_version_meta(func)
-			return error_response(str(e), "CONFIGURATION_ERROR", meta=resolved_meta)
-
-		except PasswordChangeRequired as e:
-			# Ahead of the generic path, which would answer AUTHENTICATION_ERROR: a client
-			# branches on this code to show "choose a new password" instead of a sign-in failure.
-			_rollback()
-			frappe.local.message_log = []
-			frappe.response["http_status_code"] = 403
-			resolved_meta = _resolve_version_meta(func)
-			return error_response(
-				get_error_message(e, _("You must set your own password before signing in.")),
-				"PASSWORD_CHANGE_REQUIRED",
-				meta=resolved_meta,
-			)
-
-		except UserNotActive as e:
-			# Ahead of the generic path for the same reason: a client branches on this code to
-			# show "account not active" instead of "wrong credentials". It is still a refused
-			# sign-in, so it is still logged as an auth failure.
-			_rollback()
-			message = get_error_message(e, _("User is not in active status."))
-			auth_failure(message)
-			frappe.local.message_log = []
-			frappe.response["http_status_code"] = 403
-			resolved_meta = _resolve_version_meta(func)
-			return error_response(message, "USER_NOT_ACTIVE", meta=resolved_meta)
-
 		except Exception as e:
 			_rollback()
 			status = _http_status_for(e)
-			code = error_code_for(status)
+			# An exception that names its own code is written for the caller, so its message
+			# is safe to show even on a 5xx (a missing signing key, say).
+			own_code = getattr(e, "error_code", None)
+			code = own_code or error_code_for(status)
 
 			# Log server faults, plus constraint errors: those are 4xx to the caller
 			# but usually signal a schema or race problem worth investigating.
@@ -984,21 +918,31 @@ def handle_api_errors(func):
 					),
 				)
 
-			# A 5xx message can carry internals (SQL, paths), so it is never echoed.
-			message = (
-				_("An unexpected error occurred")
-				if status >= 500
-				else get_error_message(e, _(_DEFAULT_MESSAGES.get(status, "Request could not be processed")))
-			)
+			details = field_codes = None
+			if isinstance(e, PydanticValidationError):
+				# The request schema is known only when the handler is wrapped the other way
+				# round; otherwise labels are the field names spelled out.
+				message = _("Validation failed")
+				details = validation_details(e, getattr(func, "_request_schema", None))
+				field_codes = validation_codes(e)
+			elif status >= 500 and not own_code:
+				# A 5xx message can carry internals (SQL, paths), so it is never echoed.
+				message = _("An unexpected error occurred")
+			else:
+				message = get_error_message(
+					e, _(_DEFAULT_MESSAGES.get(status, "Request could not be processed"))
+				)
+				details = getattr(e, "details", None)
 
-			# An endpoint that refuses a credential (a wrong password, a bad refresh token) is
-			# decided here; the middleware records the ones it refuses itself.
-			if status == 401:
+			# A refused credential is logged where it is decided; the middleware records the
+			# ones it refuses itself.
+			if status == 401 or isinstance(e, UserNotActive):
 				auth_failure(message)
 
 			frappe.local.message_log = []
 			frappe.response["http_status_code"] = status
-			resolved_meta = _resolve_version_meta(func)
-			return error_response(message, code, meta=resolved_meta)
+			return error_response(
+				message, code, details=details, meta=_resolve_version_meta(func), field_codes=field_codes
+			)
 
 	return wrapper
