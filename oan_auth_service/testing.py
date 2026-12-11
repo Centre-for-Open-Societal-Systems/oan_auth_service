@@ -14,7 +14,7 @@ from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request, Response
 
 from oan_auth_service.api import tokens
-from oan_auth_service.api.middleware import AUTH_JWT, validate_jwt_request
+from oan_auth_service.api.middleware import validate_jwt_request
 
 
 def bearer_for(user: str) -> str:
@@ -31,8 +31,8 @@ def dispatch_request(request: Request) -> Response:
 	"""Run `request` through the registered routes the way the app server would.
 
 	The path is matched as given (`/api/v1/...`). An unknown path or a wrong method answers
-	with the werkzeug error response. A JWT route reached as Guest is
-	refused here too, as the backstop for a path the middleware does not know.
+	with the werkzeug error response. Authentication is the middleware's job, which
+	`api_request` runs first.
 	"""
 	try:
 		endpoint, path_args = frappe.api.API_URL_MAP.bind_to_environ(request.environ).match(
@@ -41,8 +41,6 @@ def dispatch_request(request: Request) -> Response:
 	except HTTPException as e:
 		return e.get_response(request.environ)
 
-	if endpoint._route["auth"] == AUTH_JWT and frappe.session.user == "Guest":
-		raise frappe.AuthenticationError(frappe._("Authentication required"))
 	return endpoint(**path_args)
 
 
