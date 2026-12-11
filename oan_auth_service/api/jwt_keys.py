@@ -62,6 +62,9 @@ class JWTKeyConfigurationError(Exception):
 	different responses so a server misconfiguration is not reported as a bad token.
 	"""
 
+	http_status_code = 500
+	error_code = "CONFIGURATION_ERROR"
+
 
 def _key_sources() -> dict[str, str]:
 	"""Return the configured kid -> PEM source map, or raise if unusable."""
