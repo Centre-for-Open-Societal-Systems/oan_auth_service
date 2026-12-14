@@ -1,7 +1,10 @@
 """Admin user, role and permission endpoints, under `/api/v1/admin`. Rules: docs/ADMIN_API_RULES.md."""
 
+import functools
+import random
 import secrets
 import string
+import time
 
 import frappe
 from frappe import N_, _
@@ -804,6 +807,40 @@ def remove_role(user_id: str, role: str):
 _RESERVED_ROLES = frozenset((*_AMBIENT_ROLES, "Administrator", "System Manager"))
 
 
+_CONFLICT_PGCODES = ("40001", "40P01")  # serialization failure, deadlock
+_CONFLICT_RETRIES = 3
+
+
+def _is_write_conflict(exc: Exception) -> bool:
+	"""A concurrent transaction made this one fail, so running it again can succeed."""
+	return (
+		getattr(exc, "pgcode", None) in _CONFLICT_PGCODES
+		or isinstance(exc, frappe.QueryDeadlockError)
+		or (exc.args and exc.args[0] == 1213)  # MariaDB deadlock
+	)
+
+
+def _retry_on_conflict(fn):
+	"""Run `fn` again, in a fresh transaction, when a concurrent write makes it fail.
+
+	Removing permission rules rewrites every rule of the doctype, so two role deletes on one doctype can collide
+	under Postgres' snapshot isolation. The failed attempt is rolled back first, so nothing is half done.
+	"""
+
+	@functools.wraps(fn)
+	def wrapper(*args, **kwargs):
+		for attempt in range(_CONFLICT_RETRIES):
+			try:
+				return fn(*args, **kwargs)
+			except Exception as exc:
+				if attempt == _CONFLICT_RETRIES - 1 or not _is_write_conflict(exc):
+					raise
+				frappe.db.rollback()
+				time.sleep(random.uniform(0.05, 0.25) * (attempt + 1))
+
+	return wrapper
+
+
 def _scoped_role(role: str) -> str:
 	"""Return `role` if it is a service role that exists, else raise."""
 	role = role.strip()
@@ -923,6 +960,7 @@ def set_permissions(role: str, doctype: str, permissions: dict[str, bool], perml
 @validate_request(DeletePermissionSchema)
 @handle_api_errors
 @require_rule("Custom DocPerm", "delete")
+@_retry_on_conflict
 def delete_permission(role: str, doctype: str, permlevel: int = 0, **kwargs):
 	role = _scoped_role(role)
 	doctype = _scoped_doctype(doctype)
@@ -1046,11 +1084,12 @@ def update_role(role: str, disabled: bool):
 	"/roles/<role>",
 	methods=("DELETE",),
 	summary="Admin: delete a role",
-	description="Delete a role created through this API. Roles that ship with an app, and roles still held by a user, are refused.",
+	description="Delete a role created through this API, with its permission rules and its role on the Keycloak client. Roles that ship with an app, and roles still held by a user, are refused.",
 )
 @validate_request(RoleNameSchema)
 @handle_api_errors
 @require_rule("Role", "delete")
+@_retry_on_conflict
 def delete_role(role: str):
 	role = _scoped_role(role)
 	if not frappe.db.get_value("Role", role, "is_custom"):
@@ -1060,7 +1099,15 @@ def delete_role(role: str):
 			_("Role '{0}' is held by {1} user(s); revoke it first.").format(role, held),
 			frappe.ValidationError,
 		)
+	# Frappe refuses to delete a role that Custom DocPerm rows still link to. They go in this transaction, so the
+	# caller needs no request per rule and a failure leaves the role and its rules as they were.
+	doctypes = set()
+	for row in frappe.get_all("Custom DocPerm", {"role": role}, ["name", "parent"]):
+		frappe.delete_doc("Custom DocPerm", row.name, ignore_permissions=True, force=True)
+		doctypes.add(row.parent)
 	frappe.delete_doc("Role", role, ignore_permissions=True)
+	for doctype in doctypes:
+		frappe.db.after_commit.add(lambda doctype=doctype: frappe.clear_cache(doctype=doctype))
 	keycloak = keycloak_roles.sync_role(role, delete=True)
 	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
 	return success_response(data={"role": role, "keycloak": keycloak}, message=_("Role deleted"))
