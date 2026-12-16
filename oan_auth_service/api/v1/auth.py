@@ -18,6 +18,7 @@ from oan_auth_service.api import iam_tokens, tokens
 from oan_auth_service.api.iam_users import is_delegated_user
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
+	LoginEmail,
 	PasswordChangeRequired,
 	SafeEmail,
 	UserNotActive,
@@ -153,7 +154,7 @@ class LoginSchema(BaseModel):
 class RegisterUserSchema(BaseModel):
 	model_config = {"extra": "allow"}
 
-	email: SafeEmail | None = None
+	email: LoginEmail = None
 	password: str = Field(..., min_length=8, max_length=128)
 	full_name: str = Field(..., min_length=1, max_length=140)
 	phone_number: str | None = Field(
@@ -259,6 +260,35 @@ class ResetPasswordSchema(BaseModel):
 		return self
 
 
+# Room kept for append_number_if_name_exists's "-<n>" when a shortened name is taken.
+_NAME_COUNTER_ROOM = 4
+
+
+def _contact_name(contact_doc, user: str) -> str:
+	"""Contact.autoname's name for `contact_doc`, shortened when it does not fit `name`.
+
+	Contact.autoname names a contact "<full name>-<user>", numbered when taken. The user
+	is the 40-character synthetic id, so for a full name of 100 characters or more that
+	is longer than the column and the insert failed with a database error, a 500,
+	although the name passed validation (A2C-595). Frappe's name is kept whenever it
+	fits. Otherwise only the full-name part is cut, numbered the same way when taken;
+	the Contact keeps the whole name in its name fields.
+	"""
+	from frappe.contacts.doctype.contact.contact import get_full_name
+	from frappe.model.naming import append_number_if_name_exists
+
+	contact_doc.autoname()
+	if len(contact_doc.name) <= frappe.db.VARCHAR_LEN:
+		return contact_doc.name
+
+	suffix = f"-{user}"
+	room = frappe.db.VARCHAR_LEN - len(suffix) - _NAME_COUNTER_ROOM
+	full_name = get_full_name(
+		contact_doc.first_name, contact_doc.middle_name, contact_doc.last_name, contact_doc.company_name
+	)
+	return append_number_if_name_exists("Contact", full_name[:room].rstrip() + suffix)
+
+
 def create_account(
 	full_name: str,
 	email: str | None = None,
@@ -346,7 +376,7 @@ def create_account(
 				"links": [{"link_doctype": "User", "link_name": user_doc.name}],
 			}
 		)
-		contact_doc.insert(ignore_permissions=True)
+		contact_doc.insert(ignore_permissions=True, set_name=_contact_name(contact_doc, user_doc.name))
 
 	# Broadcast on_user_registered so consuming apps can create and link their own
 	# domain records. Every subscriber is called on every registration — the auth
