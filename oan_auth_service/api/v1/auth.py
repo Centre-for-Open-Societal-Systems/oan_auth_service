@@ -260,22 +260,33 @@ class ResetPasswordSchema(BaseModel):
 		return self
 
 
-# Length of a `name` column (Frappe's varchar default).
-_NAME_MAX_LENGTH = 140
+# Room kept for append_number_if_name_exists's "-<n>" when a shortened name is taken.
+_NAME_COUNTER_ROOM = 4
 
 
 def _contact_name(contact_doc, user: str) -> str:
-	"""Frappe's own Contact name, "<full name>-<user>", shortened to fit the column.
+	"""Contact.autoname's name for `contact_doc`, shortened when it does not fit `name`.
 
-	The user is the 40-character synthetic id, so Contact.autoname makes a name longer
-	than the column for any full name of 100 characters or more, and the insert fails
-	with a database error (a 500) although the name passed validation (A2C-595). Only
-	the name part is cut; the Contact keeps the whole name in its name fields. The user
-	id is new, so the result is unique without a counter.
+	Contact.autoname names a contact "<full name>-<user>", numbered when taken. The user
+	is the 40-character synthetic id, so for a full name of 100 characters or more that
+	is longer than the column and the insert failed with a database error, a 500,
+	although the name passed validation (A2C-595). Frappe's name is kept whenever it
+	fits. Otherwise only the full-name part is cut, numbered the same way when taken;
+	the Contact keeps the whole name in its name fields.
 	"""
+	from frappe.contacts.doctype.contact.contact import get_full_name
+	from frappe.model.naming import append_number_if_name_exists
+
+	contact_doc.autoname()
+	if len(contact_doc.name) <= frappe.db.VARCHAR_LEN:
+		return contact_doc.name
+
 	suffix = f"-{user}"
-	full_name = contact_doc._get_full_name()
-	return full_name[: _NAME_MAX_LENGTH - len(suffix)].rstrip() + suffix
+	room = frappe.db.VARCHAR_LEN - len(suffix) - _NAME_COUNTER_ROOM
+	full_name = get_full_name(
+		contact_doc.first_name, contact_doc.middle_name, contact_doc.last_name, contact_doc.company_name
+	)
+	return append_number_if_name_exists("Contact", full_name[:room].rstrip() + suffix)
 
 
 def create_account(

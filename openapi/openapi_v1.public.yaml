@@ -2896,6 +2896,7 @@ components:
         email:
           type: string
           format: email
+          maxLength: 140
           nullable: true
           description: Login email address
         phone_number:
@@ -3038,6 +3039,7 @@ components:
         email:
           type: string
           format: email
+          maxLength: 140
           nullable: true
           description: Login email
         phone_number:
@@ -3081,6 +3083,7 @@ components:
         email:
           type: string
           format: email
+          maxLength: 140
           nullable: true
           description: Empty or null clears it
         phone_number:

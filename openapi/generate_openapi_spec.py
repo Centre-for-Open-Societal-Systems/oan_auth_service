@@ -375,7 +375,7 @@ REQ["RegisterRequest"] = OBJ(
 			description="Password meeting complexity requirements (at least 8 characters with letters, numbers, and special characters)",
 		),
 		"full_name": S(minLength=1, maxLength=140, description="Full name of user or organization"),
-		"email": S(format="email", nullable=True, description="Login email address"),
+		"email": S(format="email", maxLength=140, nullable=True, description="Login email address"),
 		"phone_number": S(
 			nullable=True,
 			description="Phone number. Can be full international E.164 format (e.g. +251911223344) or national subscriber digits when country_code is provided.",
@@ -470,7 +470,7 @@ _TEMPORARY_PASSWORD = S(
 REQ["AdminCreateUserRequest"] = OBJ(
 	{
 		"full_name": S(minLength=1, maxLength=140),
-		"email": S(format="email", nullable=True, description="Login email"),
+		"email": S(format="email", maxLength=140, nullable=True, description="Login email"),
 		"phone_number": S(
 			nullable=True, description="E.164, or national digits when country_code is provided"
 		),
@@ -487,7 +487,7 @@ REQ["AdminUpdateUserRequest"] = OBJ(
 	{
 		"first_name": S(minLength=1, maxLength=140),
 		"last_name": S(maxLength=140, nullable=True),
-		"email": S(format="email", nullable=True, description="Empty or null clears it"),
+		"email": S(format="email", maxLength=140, nullable=True, description="Empty or null clears it"),
 		"phone_number": S(nullable=True, description="Empty or null clears it"),
 		"country_code": S(example="+251", nullable=True),
 		"enabled": B(description="false disables the account and revokes its refresh tokens"),

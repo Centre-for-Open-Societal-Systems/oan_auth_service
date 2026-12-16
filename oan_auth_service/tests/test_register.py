@@ -390,6 +390,34 @@ class TestUserRegistration(unittest.TestCase):
 		user_id = res["data"]["user"]
 		self.assertEqual(self._contact_of(user_id).name, f"Alice Smith-{user_id}")
 
+	def test_shortened_contact_name_is_numbered_when_taken(self):
+		from oan_auth_service.api.v1.auth import _contact_name
+
+		user = f"{frappe.generate_hash(length=16)}@id.openagrinet.internal"
+
+		def contact():
+			return frappe.get_doc(
+				{
+					"doctype": "Contact",
+					"first_name": "w" * 140,
+					"links": [{"link_doctype": "User", "link_name": user}],
+				}
+			)
+
+		first = _contact_name(contact(), user)
+		self.assertLessEqual(len(first), 140)
+		self.assertTrue(first.endswith(f"-{user}"))
+
+		# Only takes the name, so it has no link (the user does not exist).
+		taken = frappe.get_doc({"doctype": "Contact", "first_name": "Taken"}).insert(
+			ignore_permissions=True, set_name=first
+		)
+		self.created_contacts.append(taken.name)
+
+		second = _contact_name(contact(), user)
+		self.assertEqual(second, f"{first}-1")
+		self.assertLessEqual(len(second), 140)
+
 	def test_140_character_email_registers(self):
 		email = f"{frappe.generate_hash(length=10)}{'e' * 120}@gmail.com"
 		self.assertEqual(len(email), 140)
