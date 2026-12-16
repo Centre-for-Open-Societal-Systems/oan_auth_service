@@ -342,6 +342,69 @@ class TestUserRegistration(unittest.TestCase):
 			self.created_users.append(user_id)
 			self.assertEqual(frappe.db.get_value("User", user_id, "mobile_no"), f"+251{national_no}")
 
+	def _register_long(self, full_name, email=None):
+		with configured_keys(), override_conf(jwt_self_registerable_roles=["Customer"]):
+			res = register_user(
+				email=email or f"long_{frappe.generate_hash(length=6)}@example.com",
+				password="SecurePassword123!",
+				full_name=full_name,
+				role="Customer",
+			)
+		if res["status"] == "success":
+			self.created_users.append(res["data"]["user"])
+		return res
+
+	def _contact_of(self, user_id):
+		name = frappe.db.get_value("Dynamic Link", {"link_doctype": "User", "link_name": user_id}, "parent")
+		self.created_contacts.append(name)
+		return frappe.get_doc("Contact", name)
+
+	def test_long_full_name_registers(self):
+		# A2C-595: Contact.autoname makes "<full name>-<40-character user id>", which did
+		# not fit the 140-character name column for names of 100+ characters: a 500.
+		for length in (100, 139, 140):
+			with self.subTest(length=length):
+				full_name = "w" * length
+				res = self._register_long(full_name)
+				self.assertEqual(res["status"], "success", res)
+				user_id = res["data"]["user"]
+
+				contact = self._contact_of(user_id)
+				self.assertLessEqual(len(contact.name), 140)
+				self.assertTrue(contact.name.endswith(f"-{user_id}"))
+				# The name is shortened in the Contact's id only, never in its fields.
+				self.assertEqual(contact.first_name, full_name)
+				self.assertEqual(frappe.db.get_value("User", user_id, "first_name"), full_name)
+
+	def test_long_two_part_name_keeps_both_parts(self):
+		first, last = "a" * 70, "b" * 69
+		res = self._register_long(f"{first} {last}")
+		self.assertEqual(res["status"], "success", res)
+		contact = self._contact_of(res["data"]["user"])
+		self.assertEqual((contact.first_name, contact.last_name), (first, last))
+		self.assertLessEqual(len(contact.name), 140)
+
+	def test_short_name_keeps_frappes_contact_name(self):
+		res = self._register_long("Alice Smith")
+		self.assertEqual(res["status"], "success", res)
+		user_id = res["data"]["user"]
+		self.assertEqual(self._contact_of(user_id).name, f"Alice Smith-{user_id}")
+
+	def test_140_character_email_registers(self):
+		email = f"{frappe.generate_hash(length=10)}{'e' * 120}@gmail.com"
+		self.assertEqual(len(email), 140)
+		res = self._register_long("Long Email", email=email)
+		self.assertEqual(res["status"], "success", res)
+		self.assertEqual(self._contact_of(res["data"]["user"]).email_id, email)
+
+	def test_141_character_email_is_a_field_error(self):
+		email = "e" * 131 + "@gmail.com"
+		res = self._register_long("Long Email", email=email)
+		self.assertEqual(res["status"], "error")
+		self.assertEqual(res["code"], "VALIDATION_ERROR")
+		self.assertEqual(res["details"], {"email": "Email must not exceed 140 characters."})
+		self.assertFalse(frappe.db.exists("User", {"oan_login_email": email}))
+
 	def test_country_code_repeated_inside_phone_is_rejected(self):
 		# With country_code given, phone_number is national only; a full number there
 		# becomes +251251… and fails validation instead of being guessed at.

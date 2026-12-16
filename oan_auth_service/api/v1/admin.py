@@ -26,6 +26,7 @@ from oan_auth_service.api import keycloak_roles, permission_rules, tokens
 from oan_auth_service.api.iam_users import is_delegated_user
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
+	LoginEmail,
 	PageParams,
 	SafeEmail,
 	assemble_phone_number,
@@ -80,7 +81,7 @@ class AdminCreateUserSchema(BaseModel):
 	model_config = {"extra": "allow"}
 
 	full_name: str = Field(..., min_length=1, max_length=140)
-	email: SafeEmail | None = None
+	email: LoginEmail = None
 	phone_number: str | None = Field(
 		default=None,
 		description="E.164 number, or national digits when country_code is provided.",
@@ -109,7 +110,7 @@ class AdminListUsersSchema(PageParams):
 class AdminUpdateUserSchema(UserRefSchema):
 	first_name: str | None = Field(default=None, min_length=1, max_length=140)
 	last_name: str | None = Field(default=None, max_length=140)
-	email: SafeEmail | None = Field(default=None, description="Empty string or null clears it")
+	email: LoginEmail = Field(default=None, description="Empty string or null clears it")
 	phone_number: str | None = Field(default=None, description="Empty string or null clears it")
 	country_code: str | None = None
 	enabled: bool | None = None

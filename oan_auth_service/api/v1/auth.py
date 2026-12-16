@@ -18,6 +18,7 @@ from oan_auth_service.api import iam_tokens, tokens
 from oan_auth_service.api.iam_users import is_delegated_user
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
+	LoginEmail,
 	PasswordChangeRequired,
 	SafeEmail,
 	UserNotActive,
@@ -153,7 +154,7 @@ class LoginSchema(BaseModel):
 class RegisterUserSchema(BaseModel):
 	model_config = {"extra": "allow"}
 
-	email: SafeEmail | None = None
+	email: LoginEmail = None
 	password: str = Field(..., min_length=8, max_length=128)
 	full_name: str = Field(..., min_length=1, max_length=140)
 	phone_number: str | None = Field(
@@ -259,6 +260,24 @@ class ResetPasswordSchema(BaseModel):
 		return self
 
 
+# Length of a `name` column (Frappe's varchar default).
+_NAME_MAX_LENGTH = 140
+
+
+def _contact_name(contact_doc, user: str) -> str:
+	"""Frappe's own Contact name, "<full name>-<user>", shortened to fit the column.
+
+	The user is the 40-character synthetic id, so Contact.autoname makes a name longer
+	than the column for any full name of 100 characters or more, and the insert fails
+	with a database error (a 500) although the name passed validation (A2C-595). Only
+	the name part is cut; the Contact keeps the whole name in its name fields. The user
+	id is new, so the result is unique without a counter.
+	"""
+	suffix = f"-{user}"
+	full_name = contact_doc._get_full_name()
+	return full_name[: _NAME_MAX_LENGTH - len(suffix)].rstrip() + suffix
+
+
 def create_account(
 	full_name: str,
 	email: str | None = None,
@@ -346,7 +365,7 @@ def create_account(
 				"links": [{"link_doctype": "User", "link_name": user_doc.name}],
 			}
 		)
-		contact_doc.insert(ignore_permissions=True)
+		contact_doc.insert(ignore_permissions=True, set_name=_contact_name(contact_doc, user_doc.name))
 
 	# Broadcast on_user_registered so consuming apps can create and link their own
 	# domain records. Every subscriber is called on every registration — the auth
