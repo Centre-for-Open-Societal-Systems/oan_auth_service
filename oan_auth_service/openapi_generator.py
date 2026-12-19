@@ -257,6 +257,11 @@ def build_openapi(
 			op["x-legacy-rpc-method"] = f"{unwrapped.__module__}.{func_name}"
 			if route.get("tier"):
 				op["x-gateway-tier"] = route["tier"]
+			if route.get("permissions"):
+				op["x-required-permissions"] = [
+					{key: value for key, value in requirement.items() if value}
+					for requirement in route["permissions"]
+				]
 			if route.get("security"):
 				op["security"] = [{route["security"]: []}]
 			elif security_for:
