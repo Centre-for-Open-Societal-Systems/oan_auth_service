@@ -15,7 +15,7 @@ from pydantic import ValidationError as PydanticValidationError
 from werkzeug.wrappers import Response
 
 from oan_auth_service.api.field_errors import validation_codes, validation_details
-from oan_auth_service.api.operational_log import auth_failure
+from oan_auth_service.api.operational_log import auth_failure, permission_denied
 
 
 class _DummyException(Exception):
@@ -370,6 +370,9 @@ def require_permission(doctype: str, *ptypes: str, doc: str | None = None):
 	A record that does not exist raises DoesNotExistError, as `frappe.has_permission`
 	does. When the argument is not passed, the doctype-level check is made.
 
+	A refusal is written to the operational log as `security.permission_denied` (who, which
+	permission, on what) before it is raised.
+
 	Without `doc` this is the doctype-level check only. Row-level access still comes
 	from the app's permission hooks when the handler loads the document.
 	"""
@@ -388,7 +391,11 @@ def require_permission(doctype: str, *ptypes: str, doc: str | None = None):
 				record = kwargs.get(doc) or signature.bind_partial(*args, **kwargs).arguments.get(doc)
 			record_args = {"doc": record} if record else {}
 			for ptype in ptypes:
-				frappe.has_permission(doctype, ptype, throw=True, **record_args)
+				try:
+					frappe.has_permission(doctype, ptype, throw=True, **record_args)
+				except frappe.PermissionError:
+					permission_denied(doctype, ptype, record)
+					raise
 			return fn(*args, **kwargs)
 
 		return wrapper
