@@ -356,17 +356,22 @@ def require_rule(doctype: str, ptype: str):
 	return decorator
 
 
-def require_permission(doctype: str, ptype: str):
-	"""Reject the call unless the caller holds `ptype` on `doctype` through DocPerm.
+def require_permission(doctype: str, *ptypes: str):
+	"""Reject the call unless the caller holds every `ptype` on `doctype` through DocPerm.
+
+	Name one permission type, or several to require them all (`"create", "write"`).
 
 	This is the doctype-level check only. Row-level access still comes from the
 	app's permission hooks when the handler loads the document.
 	"""
+	if not ptypes:
+		raise TypeError("require_permission needs at least one permission type")
 
 	def decorator(fn):
 		@wraps(fn)
 		def wrapper(*args, **kwargs):
-			frappe.has_permission(doctype, ptype, throw=True)
+			for ptype in ptypes:
+				frappe.has_permission(doctype, ptype, throw=True)
 			return fn(*args, **kwargs)
 
 		return wrapper
