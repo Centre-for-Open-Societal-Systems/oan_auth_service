@@ -363,17 +363,39 @@ def require_rule(doctype: str, ptype: str):
 	return decorator
 
 
-def require_permission(doctype: str, ptype: str):
-	"""Reject the call unless the caller holds `ptype` on `doctype` through DocPerm.
+def require_permission(doctype: str, *ptypes: str, doc: str | None = None):
+	"""Reject the call unless the caller holds every `ptype` on `doctype` through DocPerm.
 
-	This is the doctype-level check only. Row-level access still comes from the
-	app's permission hooks when the handler loads the document.
+	Name one permission type, or several to require them all (`"create", "write"`).
+
+	With `doc`, the name of the handler argument that carries a record's id (a path
+	argument such as `lead_id`), the check is made on that record, so the app's
+	record-level permission hooks (bank scoping, say) apply:
+
+		@require_permission("A2C Lead", "read", doc="lead_id")
+
+	A record that does not exist raises DoesNotExistError, as `frappe.has_permission`
+	does. When the argument is not passed, the doctype-level check is made.
+
+	Without `doc` this is the doctype-level check only. Row-level access still comes
+	from the app's permission hooks when the handler loads the document.
 	"""
+	if not ptypes:
+		raise TypeError("require_permission needs at least one permission type")
 
 	def decorator(fn):
+		signature = inspect.signature(fn)
+
 		@wraps(fn)
 		def wrapper(*args, **kwargs):
-			frappe.has_permission(doctype, ptype, throw=True)
+			record = None
+			if doc:
+				# A keyword is the usual case (the router passes path arguments by name,
+				# and handlers take `**kwargs`); a named positional parameter also works.
+				record = kwargs.get(doc) or signature.bind_partial(*args, **kwargs).arguments.get(doc)
+			record_args = {"doc": record} if record else {}
+			for ptype in ptypes:
+				frappe.has_permission(doctype, ptype, throw=True, **record_args)
 			return fn(*args, **kwargs)
 
 		return wrapper
