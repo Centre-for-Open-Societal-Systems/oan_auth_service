@@ -124,6 +124,13 @@ class TestRegisterMessages(unittest.TestCase):
 			{"email": "Email address is not in a valid format."},
 		)
 
+	def test_email_length_boundaries(self):
+		self.assertEqual(_errors(self.Register, **self._payload(email="e" * 130 + "@gmail.com")), {})
+		self.assertEqual(
+			_errors(self.Register, **self._payload(email="e" * 131 + "@gmail.com")),
+			{"email": "Email must not exceed 140 characters."},
+		)
+
 	def test_all_errors_are_reported_together(self):
 		errors = _errors(self.Register, email="bad", password="short", full_name="n" * 141)
 		self.assertEqual(sorted(errors), ["email", "full_name", "password"])
@@ -178,6 +185,19 @@ class TestAdminMessages(unittest.TestCase):
 			{"full_name": "Full name must not exceed 140 characters."},
 		)
 		self.assertEqual(_errors(Schema, email="a@example.com"), {"full_name": "Full name is required."})
+
+	def test_email_length(self):
+		long_email = "e" * 131 + "@gmail.com"
+		for Schema, base in (
+			(admin.AdminCreateUserSchema, {"full_name": "Alice"}),
+			(admin.AdminUpdateUserSchema, {"user_id": "u"}),
+		):
+			with self.subTest(schema=Schema.__name__):
+				self.assertEqual(_errors(Schema, **base, email="e" * 130 + "@gmail.com"), {})
+				self.assertEqual(
+					_errors(Schema, **base, email=long_email),
+					{"email": "Email must not exceed 140 characters."},
+				)
 
 	def test_temporary_password(self):
 		Schema = admin.AdminTemporaryPasswordSchema

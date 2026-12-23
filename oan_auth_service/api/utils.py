@@ -16,6 +16,7 @@ from werkzeug.wrappers import Response
 
 from oan_auth_service.api.field_errors import validation_codes, validation_details
 from oan_auth_service.api.operational_log import auth_failure, permission_denied
+from oan_auth_service.setup.install import LOGIN_EMAIL_MAX_LENGTH
 
 
 class _DummyException(Exception):
@@ -162,6 +163,12 @@ def assemble_phone_number(phone: str | None, country_code: str | None = None) ->
 
 SafeDate = Annotated[str | None, BeforeValidator(validate_date_string)]
 SafeEmail = Annotated[str | None, BeforeValidator(validate_email_string)]
+# An email an account signs in with: SafeEmail capped at the stored length. The cap sits
+# on the str, ahead of the validator: on `str | None`, or after a validator, pydantic
+# reports it as a list limit ("at most 140 items") instead of a character limit.
+LoginEmail = (
+	Annotated[str, Field(max_length=LOGIN_EMAIL_MAX_LENGTH), BeforeValidator(validate_email_string)] | None
+)
 RequiredEmail = Annotated[str, BeforeValidator(validate_email_string)]
 SafePhone = Annotated[str | None, BeforeValidator(validate_phone_string)]
 RequiredPhone = Annotated[str, BeforeValidator(validate_mobile)]

@@ -4,10 +4,15 @@ See docs/ARCHITECTURE.md, Fields added to `User`.
 """
 
 import frappe
+from frappe.database.database import Database
 
 # The canonical name of the field, defined here because this is what creates it.
 # Everything that reads it imports from here rather than repeating the string.
 LOGIN_EMAIL_FIELD = "oan_login_email"
+# The field is Data, so it holds Frappe's varchar length, as does Contact Email.email_id.
+# Request schemas cap the email at this, so a longer one is a field error, not a failed
+# save. Read from the class: schemas are built at import, before frappe.db is connected.
+LOGIN_EMAIL_MAX_LENGTH = Database.VARCHAR_LEN
 MUST_CHANGE_PASSWORD_FIELD = "oan_must_change_password"
 DA_REGISTRY_ID_FIELD = "da_registry_id"
 CENTRAL_ADMIN_ROLE = "OAN Administrator"
