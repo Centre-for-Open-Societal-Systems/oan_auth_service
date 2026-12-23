@@ -22,6 +22,7 @@ _KEY = re.compile(r"[A-Za-z0-9._:\-]{8,128}")
 _METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 # How long a retry waits for a request still running before it gets 409.
 IN_FLIGHT_WAIT = 1
+_SAVEPOINT = "oan_idempotency_key"
 
 
 class IdempotencyKeyInvalid(frappe.ValidationError):
@@ -76,9 +77,14 @@ def idempotent(fn: Callable | None = None, *, required: bool = False) -> Callabl
 			# by a finished request is replayed; one held by a request still running after
 			# `IN_FLIGHT_WAIT` seconds is a conflict.
 			previous = set_lock_wait(IN_FLIGHT_WAIT)
+			frappe.db.savepoint(_SAVEPOINT)
 			try:
 				doc.insert(ignore_permissions=True)
 			except frappe.DuplicateEntryError, frappe.UniqueValidationError:
+				# On Postgres the failed insert aborts the whole transaction, and the replay's
+				# read would fail with it. Undo only the insert, and its "already exists" message.
+				frappe.db.rollback(save_point=_SAVEPOINT)
+				frappe.local.message_log = []
 				return _replay(name, fingerprint)
 			except frappe.QueryTimeoutError:
 				_observe("in_progress", name)
