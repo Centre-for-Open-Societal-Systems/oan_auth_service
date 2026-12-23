@@ -167,6 +167,10 @@ def peek_issuer(token: str) -> str | None:
 def service_for_token(token: str) -> frappe._dict:
 	"""The enabled login option whose `issuer` is the token's `iss`, or raise TokenError.
 
+	`azp` must be the row's `client_id` only on a row with `default_roles`: those are granted to
+	any accepted token, so without it any client of the issuer would get them. Other rows grant
+	only the IAM's `client_roles`, so any client is accepted, as the OpenG2P registries do.
+
 	No IAM is called for a token this refuses. Reading `azp` unverified is safe:
 	IAM verifies the same token next, and the request fails if it does not.
 	"""
@@ -176,7 +180,7 @@ def service_for_token(token: str) -> frappe._dict:
 	service = settings.iam_service_for_issuer(iss, azp=azp)
 	if service is None:
 		raise TokenError("Token issuer is not an enabled login option")
-	if service.client_id and azp != service.client_id:
+	if service.default_roles and service.client_id and azp != service.client_id:
 		raise TokenError(f"Token azp does not match the client_id of login option {service.key!r}")
 	return service
 
