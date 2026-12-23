@@ -15,7 +15,7 @@ from pydantic import ValidationError as PydanticValidationError
 from werkzeug.wrappers import Response
 
 from oan_auth_service.api.field_errors import validation_codes, validation_details
-from oan_auth_service.api.operational_log import auth_failure
+from oan_auth_service.api.operational_log import auth_failure, permission_denied
 from oan_auth_service.setup.install import LOGIN_EMAIL_MAX_LENGTH
 
 
@@ -363,19 +363,64 @@ def require_rule(doctype: str, ptype: str):
 	return decorator
 
 
-def require_permission(doctype: str, ptype: str):
-	"""Reject the call unless the caller holds `ptype` on `doctype` through DocPerm.
+def require_permission(doctype: str, *ptypes: str, doc: str | None = None, hide_denied: bool = False):
+	"""Reject the call unless the caller holds every `ptype` on `doctype` through DocPerm.
 
-	This is the doctype-level check only. Row-level access still comes from the
-	app's permission hooks when the handler loads the document.
+	Name one permission type, or several to require them all (`"create", "write"`).
+
+	With `doc`, the name of the handler argument that carries a record's id (a path
+	argument such as `lead_id`), the check is made on that record, so the app's
+	record-level permission hooks (bank scoping, say) apply:
+
+		@require_permission("A2C Lead", "read", doc="lead_id")
+
+	A record that does not exist raises DoesNotExistError, as `frappe.has_permission`
+	does. When the argument is not passed, the doctype-level check is made.
+
+	With `hide_denied`, a record the caller may not have is answered as one that does not
+	exist (DoesNotExistError, a 404) instead of PermissionError (a 403), so the answer does
+	not tell a caller which ids exist. It applies only to a record check; it is off by
+	default, so an endpoint says when it wants it.
+
+	A refusal is written to the operational log as `security.permission_denied` (who, which
+	permission, on what) before it is raised, whichever way the caller is answered.
+
+	The requirement is also recorded on the function as `required_permissions`, which
+	`rest` reads into the route's metadata (and the OpenAPI spec lists), so the decorator is
+	the one place it is written.
+
+	Without `doc` this is the doctype-level check only. Row-level access still comes
+	from the app's permission hooks when the handler loads the document.
 	"""
+	if not ptypes:
+		raise TypeError("require_permission needs at least one permission type")
+	requirement = {"doctype": doctype, "permissions": list(ptypes), "record": doc, "hide_denied": hide_denied}
 
 	def decorator(fn):
+		signature = inspect.signature(fn)
+
 		@wraps(fn)
 		def wrapper(*args, **kwargs):
-			frappe.has_permission(doctype, ptype, throw=True)
+			record = None
+			if doc:
+				# A keyword is the usual case (the router passes path arguments by name,
+				# and handlers take `**kwargs`); a named positional parameter also works.
+				record = kwargs.get(doc) or signature.bind_partial(*args, **kwargs).arguments.get(doc)
+			record_args = {"doc": record} if record else {}
+			for ptype in ptypes:
+				try:
+					frappe.has_permission(doctype, ptype, throw=True, **record_args)
+				except frappe.PermissionError:
+					permission_denied(doctype, ptype, record)
+					if hide_denied and record:
+						raise frappe.DoesNotExistError(
+							_("{0} {1} not found").format(_(doctype), record)
+						) from None
+					raise
 			return fn(*args, **kwargs)
 
+		# After `wraps`, which copied what an inner guard recorded: stacked guards add up.
+		wrapper.required_permissions = (*getattr(fn, "required_permissions", ()), requirement)
 		return wrapper
 
 	return decorator

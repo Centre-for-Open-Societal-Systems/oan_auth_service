@@ -195,6 +195,10 @@ class TestIAMLoginDiscovery(unittest.TestCase):
 		if not existed:
 			make_iam_service(settings.LOCAL_LOGIN_KEY, label="Sign in", sort_order=-30)
 			self.addCleanup(delete_iam_service, settings.LOCAL_LOGIN_KEY)
+		elif not frappe.db.get_value("OAN IAM Service", settings.LOCAL_LOGIN_KEY, "enabled"):
+			# A site may keep the local login turned off.
+			frappe.db.set_value("OAN IAM Service", settings.LOCAL_LOGIN_KEY, "enabled", 1)
+			self.addCleanup(frappe.db.set_value, "OAN IAM Service", settings.LOCAL_LOGIN_KEY, "enabled", 0)
 		status, body = self.call("/api/v1/auth/iam/providers")
 		self.assertEqual(status, 200, body)
 		self.assertIn(settings.LOCAL_LOGIN_KEY, [p["key"] for p in body["data"]["providers"]])

@@ -466,3 +466,23 @@ def auth_failure(reason: str, level: int = logging.WARNING) -> None:
 			None,
 		),
 	)
+
+
+def permission_denied(doctype: str, ptype: str, doc=None, level: int = logging.WARNING) -> None:
+	"""Emit `security.permission_denied`: who was refused which permission, on what; the caller sees only a 403.
+
+	Where it is decided, in `require_permission`. The user id is masked, `doc` is the record id
+	the guard checked (None for a doctype-level check), and nothing from the request body is logged.
+	"""
+	request = getattr(frappe.local, "request", None)
+	emit(
+		"security.permission_denied",
+		level,
+		user=mask_user(getattr(frappe.session, "user", None)),
+		doctype=doctype,
+		ptype=ptype,
+		doc=scrub_text(doc, 140) if doc else None,
+		method=request.method if request else None,
+		path=scrub_text(request.path, 300) if request else None,
+		client_ip=mask_ip(getattr(frappe.local, "request_ip", None)),
+	)

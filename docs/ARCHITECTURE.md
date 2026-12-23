@@ -388,6 +388,10 @@ on a production bench) and masking.
 - `security.auth_failure` is emitted where a refusal is decided: the middleware (`_reject`) and
   `handle_api_errors` for an endpoint answering 401. The caller sees one 401; the line records
   which kind of credential was offered (never the credential), from where, and for which account.
+- `security.permission_denied` is emitted by `require_permission` when it refuses a caller: the
+  masked user, the doctype, the permission type, the record id when the guard checked one, and
+  the request's method, path and masked address. The caller sees one 403; the line says what was
+  refused. Nothing from the request body is logged.
 
 ## Configuration
 
