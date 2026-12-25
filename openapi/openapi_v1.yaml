@@ -661,6 +661,56 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AdminCreateUserRequest'
+  /api/v1/admin/delegated-users:
+    post:
+      tags:
+      - Admin
+      summary: 'Admin: ensure a delegated user exists'
+      description: Create the local account that an identity-provider user would get at first sign-in,
+        on every login option of `realm` whose Application is `client_id`. An account that already exists
+        is left unchanged, so the call is safe to repeat. A new account gets the service roles in `roles`
+        and the option's default roles; the next sign-in syncs them again. Answers 404 when no login option
+        matches.
+      operationId: post_api_v1_admin_delegated_users
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '400':
+          description: Validation or Client Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '401':
+          description: Unauthorized / Authentication Required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '403':
+          description: Caller lacks System Manager / Administrator, or the target account is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminEnsureDelegatedUserSchema'
   /api/v1/admin/users/{user_id}:
     get:
       tags:
@@ -2537,6 +2587,64 @@ components:
       required:
       - return_url
       title: IAMLoginSchema
+      type: object
+    AdminEnsureDelegatedUserSchema:
+      additionalProperties: false
+      properties:
+        realm:
+          description: Keycloak realm of the login option
+          minLength: 1
+          title: Realm
+          type: string
+        client_id:
+          description: The service's Keycloak client (Application)
+          minLength: 1
+          title: Client Id
+          type: string
+        sub:
+          description: The user's id in the identity provider (token `sub`)
+          minLength: 1
+          title: Sub
+          type: string
+        username:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Username
+        email:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Email
+        first_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: First Name
+        last_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Last Name
+        roles:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          default: null
+          description: Client roles the user holds; applied only when the user is created
+          title: Roles
+      required:
+      - realm
+      - client_id
+      - sub
+      title: AdminEnsureDelegatedUserSchema
       type: object
     PermissionQuerySchema:
       properties:
