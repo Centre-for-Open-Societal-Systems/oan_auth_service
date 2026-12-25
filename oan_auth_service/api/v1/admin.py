@@ -23,7 +23,13 @@ from frappe.utils.password import set_encrypted_password
 from pydantic import BaseModel, Field, field_validator
 
 from oan_auth_service.api import keycloak_roles, permission_rules, tokens
-from oan_auth_service.api.iam_users import is_delegated_user
+from oan_auth_service.api.iam_users import (
+	is_delegated_user,
+	resolve_user,
+	sync_profile,
+	sync_roles,
+	user_name_for_sub,
+)
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
 	LoginEmail,
@@ -93,6 +99,21 @@ class AdminCreateUserSchema(BaseModel):
 	)
 
 	_temporary_password = field_validator("temporary_password")(_check_temporary_password)
+
+
+class AdminEnsureDelegatedUserSchema(BaseModel):
+	model_config = {"extra": "forbid"}
+
+	realm: str = Field(..., min_length=1, description="Keycloak realm of the login option")
+	client_id: str = Field(..., min_length=1, description="The service's Keycloak client (Application)")
+	sub: str = Field(..., min_length=1, description="The user's id in the identity provider (token `sub`)")
+	username: str | None = None
+	email: str | None = None
+	first_name: str | None = None
+	last_name: str | None = None
+	roles: list[str] | str | None = Field(
+		default=None, description="Client roles the user holds; applied only when the user is created"
+	)
 
 
 class AdminListUsersSchema(PageParams):
@@ -323,6 +344,22 @@ def _guard_role_change(user: str) -> None:
 		frappe.throw(_(_DELEGATED_ROLES_MESSAGE), frappe.PermissionError)
 
 
+def _login_options(realm: str, client_id: str) -> list:
+	"""The enabled login options of `realm` whose Application is `client_id`, or 404."""
+	suffix = f"/realms/{realm}"
+	matches = [
+		s
+		for s in settings.iam_services()
+		if s.application == client_id and (s.issuer or "").rstrip("/").endswith(suffix)
+	]
+	if not matches:
+		frappe.throw(
+			_("No login option for realm {0} with application {1}.").format(realm, client_id),
+			frappe.DoesNotExistError,
+		)
+	return matches
+
+
 def _validate_roles(roles: list[str]) -> list[str]:
 	"""Check every role exists and the caller may grant it."""
 	for r in roles:
@@ -527,6 +564,50 @@ def create_user(
 	if generated:
 		data["temporary_password"] = pwd
 	return success_response(data=data, message=_("User created"))
+
+
+@route(
+	"/delegated-users",
+	methods=("POST",),
+	summary="Admin: ensure a delegated user exists",
+	description="Create the local account that an identity-provider user would get at first sign-in, on every login option of `realm` whose Application is `client_id`. An account that already exists is left unchanged, so the call is safe to repeat. A new account gets the service roles in `roles` and the option's default roles; the next sign-in syncs them again. Answers 404 when no login option matches.",
+)
+@validate_request(AdminEnsureDelegatedUserSchema)
+@handle_api_errors
+@require_rule("User", "create")
+def ensure_delegated_user(
+	realm: str,
+	client_id: str,
+	sub: str,
+	username: str | None = None,
+	email: str | None = None,
+	first_name: str | None = None,
+	last_name: str | None = None,
+	roles: list[str] | str | None = None,
+):
+	services = _login_options(realm, client_id)
+	granted = [r for r in parse_multi_value(roles) if _role_in_scope(r)]
+	principal = {
+		"sub": sub,
+		"preferred_username": username,
+		"email": email,
+		"given_name": first_name,
+		"family_name": last_name,
+		"client_roles": {client_id: granted},
+	}
+
+	results = []
+	for service in services:
+		user = user_name_for_sub(sub, service.key)
+		created = not frappe.db.exists("User", user)
+		if created:
+			resolve_user(principal, service)
+			sync_profile(user, principal)
+			sync_roles(user, principal, service)
+			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		results.append({"login_option": service.key, "user": user, "created": created})
+
+	return success_response(data={"users": results})
 
 
 @route(
