@@ -117,6 +117,7 @@ _IAM_SERVICE_FIELDS = (
 	"label",
 	"icon",
 	"sort_order",
+	"user_type",
 	"base_url",
 	"provider_id",
 	"issuer",

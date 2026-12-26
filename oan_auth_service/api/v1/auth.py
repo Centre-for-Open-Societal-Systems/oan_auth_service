@@ -152,6 +152,12 @@ class LoginSchema(BaseModel):
 	scope: str | list[str] | None = None
 
 
+class MeSchema(BaseModel):
+	portal: str | None = Field(
+		default=None, max_length=140, description="Key of the login option the user picked on the login page"
+	)
+
+
 class RegisterUserSchema(BaseModel):
 	model_config = {"extra": "allow"}
 
@@ -1044,10 +1050,11 @@ def collect_profiles(user_doc, roles: list[str]) -> dict:
 	"/me",
 	methods=("GET",),
 	summary="Introspect current authenticated user",
-	description="Introspect identity details, contact information, assigned roles, DocPerm permissions, and app-specific profiles for the authenticated user.",
+	description="Introspect identity details, contact information, assigned roles, DocPerm permissions, and app-specific profiles for the authenticated user. `user_type` is that of the login option named by `portal`, or null.",
 )
+@validate_request(MeSchema)
 @handle_api_errors
-def get_me():
+def get_me(portal: str | None = None):
 	"""Introspect the current user and collect each app's `on_user_profile` data under `data.profiles`."""
 	if not frappe.session.user or frappe.session.user == "Guest":
 		raise frappe.AuthenticationError(_("Authentication required"))
@@ -1062,6 +1069,10 @@ def get_me():
 	option_key = getattr(frappe.local, "oan_auth_login_option", None)
 	option = settings.iam_service(option_key) if option_key else None
 
+	# `portal` is the caller's word for the button it pressed. Options that share an identity provider
+	# issue indistinguishable tokens, so it cannot be read from the token. It only picks a view.
+	picked = next((s for s in settings.iam_services() if s.key == portal), None) if portal else None
+
 	data = {
 		"user": user_doc.name,
 		"first_name": user_doc.first_name,
@@ -1075,6 +1086,7 @@ def get_me():
 		"permissions": collect_permissions(user_doc.name),
 		"login_option": option.key if option else settings.LOCAL_LOGIN_KEY,
 		"cookie_prefix": option.cookie_prefix if option else None,
+		"user_type": (picked.user_type or None) if picked else None,
 	}
 
 	profiles = collect_profiles(user_doc, roles)

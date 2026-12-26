@@ -183,6 +183,10 @@ data(
 				example="911223344", nullable=True, description="National subscriber phone number"
 			),
 			"roles": ARR(S(), description="List of assigned roles"),
+			"user_type": S(
+				nullable=True,
+				description="User type of the login option named by `portal`, for picking a view",
+			),
 			"permissions": ARR(
 				S(example="A2C Lead:read"),
 				description="`<DocType>:<right>` grants held through DocPerm on installed apps",
@@ -522,10 +526,18 @@ QUERY_PARAMS: dict[str, list[dict[str, Any]]] = {
 		{"name": "role", "in": "query", "schema": S(), "description": "Holds this role"},
 		{"name": "enabled", "in": "query", "schema": B()},
 	],
+	"MeSchema": [
+		{
+			"name": "portal",
+			"in": "query",
+			"schema": S(),
+			"description": "Key of the login option the user picked",
+		},
+	],
 }
 
 # Request schemas whose fields all arrive in the path or query: no request body.
-NO_BODY_SCHEMAS = {"UserRefSchema", "RoleRefSchema", "AdminListUsersSchema"}
+NO_BODY_SCHEMAS = {"UserRefSchema", "RoleRefSchema", "AdminListUsersSchema", "MeSchema"}
 
 
 # ---------------------------------------------------------------------------
