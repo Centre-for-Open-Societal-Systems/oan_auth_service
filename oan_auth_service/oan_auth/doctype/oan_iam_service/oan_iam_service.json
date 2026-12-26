@@ -13,7 +13,6 @@
   "label",
   "icon",
   "sort_order",
-  "user_type",
   "iam_section",
   "base_url",
   "request_timeout",
@@ -70,12 +69,6 @@
    "fieldtype": "Int",
    "in_list_view": 1,
    "label": "Sort Order"
-  },
-  {
-   "description": "Which view a UI shows someone who signs in with this option, for example `submitter` or `staff`. Returned by `/auth/me` as `user_type`. Display only: it grants and limits nothing.",
-   "fieldname": "user_type",
-   "fieldtype": "Data",
-   "label": "User Type"
   },
   {
    "depends_on": "eval:doc.key !== 'local'",
@@ -173,7 +166,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-12-26 12:00:00.000000",
+ "modified": "2026-12-26 21:00:00.000000",
  "modified_by": "Administrator",
  "module": "OAN Auth",
  "name": "OAN IAM Service",

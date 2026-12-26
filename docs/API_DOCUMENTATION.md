@@ -655,7 +655,6 @@ Returns the profile, identity attributes, and assigned roles of the currently au
 - **Authorization**: Required (`Bearer <access_token>`)
 - **Headers**:
   - `Authorization: Bearer <access_token>`
-- **Query**: `portal` (optional), the key of the login option the user picked on the login page.
 
 #### Response: `200 OK`
 
@@ -691,27 +690,43 @@ Returns the profile, identity attributes, and assigned roles of the currently au
 
 #### Response Fields (`data`)
 
-| Field           | Type               | Description                                                                          |
-| :-------------- | :----------------- | :----------------------------------------------------------------------------------- |
-| `user`          | `string`           | Unique User ID / internal handle.                                                    |
-| `first_name`    | `string` \| `null` | First name.                                                                          |
-| `last_name`     | `string` \| `null` | Last name.                                                                           |
-| `full_name`     | `string`           | Display name.                                                                        |
-| `login_email`   | `string` \| `null` | Authoritative login email address.                                                   |
-| `mobile_no`     | `string` \| `null` | Complete international mobile number (E.164 format).                                 |
-| `country_code`  | `string` \| `null` | Extracted country calling code (e.g. `+251`).                                        |
-| `phone_number`  | `string` \| `null` | Extracted national subscriber phone number (e.g. `911223344`).                       |
-| `roles`         | `array[string]`    | Active roles assigned to the user.                                                   |
-| `permissions`   | `array[string]`    | `<DocType>:<right>` grants held through DocPerm (see below).                         |
-| `login_option`  | `string`           | Login option the token came through: an `OAN IAM Service` key, or `local`.           |
-| `cookie_prefix` | `string` \| `null` | That option's IAM cookie prefix; `null` for `local`.                                 |
-| `user_type`     | `string` \| `null` | `user_type` of the login option named by `portal`. Display only; `null` without one. |
-| `profiles`      | `object`           | Namespaced domain profiles supplied by installed apps via `on_user_profile`.         |
+| Field           | Type               | Description                                                                  |
+| :-------------- | :----------------- | :--------------------------------------------------------------------------- |
+| `user`          | `string`           | Unique User ID / internal handle.                                            |
+| `first_name`    | `string` \| `null` | First name.                                                                  |
+| `last_name`     | `string` \| `null` | Last name.                                                                   |
+| `full_name`     | `string`           | Display name.                                                                |
+| `login_email`   | `string` \| `null` | Authoritative login email address.                                           |
+| `mobile_no`     | `string` \| `null` | Complete international mobile number (E.164 format).                         |
+| `country_code`  | `string` \| `null` | Extracted country calling code (e.g. `+251`).                                |
+| `phone_number`  | `string` \| `null` | Extracted national subscriber phone number (e.g. `911223344`).               |
+| `roles`         | `array[string]`    | Active roles assigned to the user.                                           |
+| `permissions`   | `array[string]`    | `<DocType>:<right>` grants and `capability:<app>.<name>` facts (see below).  |
+| `login_option`  | `string`           | Login option the token came through: an `OAN IAM Service` key, or `local`.   |
+| `cookie_prefix` | `string` \| `null` | That option's IAM cookie prefix; `null` for `local`.                         |
+| `profiles`      | `object`           | Namespaced domain profiles supplied by installed apps via `on_user_profile`. |
 
 `permissions` covers the DocTypes of every installed app except Frappe, custom Permission Types
 included (for example `A2C Lead:work`). An app that checks a Frappe DocType adds it with the
 `oan_auth_permission_doctypes` hook in its `hooks.py` (for example `["Notification"]`). The list reflects role permissions only: whether the user may
 open a particular record is still decided by the endpoint that serves it.
+
+#### Capabilities
+
+A capability is a yes/no fact about a user that DocPerm cannot express, derived from an app's own
+records (for example whether the user sits on an officer desk). Each one the user holds is listed
+in `permissions` as `capability:<app>.<name>`, so a client checks it like any other entry.
+
+An app registers one with a predicate that takes the user id:
+
+```python
+oan_auth_capabilities = {"myapp.name": "myapp.permissions.predicate"}
+```
+
+It guards an endpoint with `require_capability("myapp.name")` from
+`oan_auth_service.api.utils`, which answers 403 to a user who does not hold it. The OpenAPI spec
+lists the names as `x-required-capabilities`. A predicate runs at most once per request and is not
+cached between requests; one that raises, and a name no app registers, count as not held.
 
 ---
 

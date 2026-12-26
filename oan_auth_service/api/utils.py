@@ -14,6 +14,7 @@ from pydantic import BaseModel, BeforeValidator, Field, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from werkzeug.wrappers import Response
 
+from oan_auth_service.api.capabilities import has_capability
 from oan_auth_service.api.field_errors import validation_codes, validation_details
 from oan_auth_service.api.operational_log import auth_failure, permission_denied
 from oan_auth_service.setup.install import LOGIN_EMAIL_MAX_LENGTH
@@ -421,6 +422,31 @@ def require_permission(doctype: str, *ptypes: str, doc: str | None = None, hide_
 
 		# After `wraps`, which copied what an inner guard recorded: stacked guards add up.
 		wrapper.required_permissions = (*getattr(fn, "required_permissions", ()), requirement)
+		return wrapper
+
+	return decorator
+
+
+def require_capability(name: str):
+	"""Reject the call unless the caller holds the capability `name` (see `api/capabilities.py`).
+
+	A refusal is written to the operational log as `security.permission_denied`. The name is
+	recorded on the function as `required_capabilities`, which `rest` reads into the route's
+	metadata and the OpenAPI spec lists.
+
+	It gates the operation as a whole. Record-level access is still `require_permission`'s and
+	the app's permission hooks'.
+	"""
+
+	def decorator(fn):
+		@wraps(fn)
+		def wrapper(*args, **kwargs):
+			if not has_capability(name, frappe.session.user):
+				permission_denied("capability", name)
+				frappe.throw(_("You do not have access to this action."), frappe.PermissionError)
+			return fn(*args, **kwargs)
+
+		wrapper.required_capabilities = (*getattr(fn, "required_capabilities", ()), name)
 		return wrapper
 
 	return decorator

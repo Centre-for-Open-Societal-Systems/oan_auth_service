@@ -16,6 +16,7 @@ from frappe.utils.password import passlibctx
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from oan_auth_service.api import iam_tokens, tokens
+from oan_auth_service.api.capabilities import collect_capabilities
 from oan_auth_service.api.iam_users import is_delegated_user
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
@@ -150,12 +151,6 @@ class LoginSchema(BaseModel):
 	pwd: str = Field(..., min_length=1, title=N_("Password"))
 	remember_me: bool = False
 	scope: str | list[str] | None = None
-
-
-class MeSchema(BaseModel):
-	portal: str | None = Field(
-		default=None, max_length=140, description="Key of the login option the user picked on the login page"
-	)
 
 
 class RegisterUserSchema(BaseModel):
@@ -1050,11 +1045,10 @@ def collect_profiles(user_doc, roles: list[str]) -> dict:
 	"/me",
 	methods=("GET",),
 	summary="Introspect current authenticated user",
-	description="Introspect identity details, contact information, assigned roles, DocPerm permissions, and app-specific profiles for the authenticated user. `user_type` is that of the login option named by `portal`, or null.",
+	description="Introspect identity details, contact information, assigned roles, DocPerm permissions and capabilities, and app-specific profiles for the authenticated user.",
 )
-@validate_request(MeSchema)
 @handle_api_errors
-def get_me(portal: str | None = None):
+def get_me():
 	"""Introspect the current user and collect each app's `on_user_profile` data under `data.profiles`."""
 	if not frappe.session.user or frappe.session.user == "Guest":
 		raise frappe.AuthenticationError(_("Authentication required"))
@@ -1069,10 +1063,6 @@ def get_me(portal: str | None = None):
 	option_key = getattr(frappe.local, "oan_auth_login_option", None)
 	option = settings.iam_service(option_key) if option_key else None
 
-	# `portal` is the caller's word for the button it pressed. Options that share an identity provider
-	# issue indistinguishable tokens, so it cannot be read from the token. It only picks a view.
-	picked = next((s for s in settings.iam_services() if s.key == portal), None) if portal else None
-
 	data = {
 		"user": user_doc.name,
 		"first_name": user_doc.first_name,
@@ -1083,10 +1073,9 @@ def get_me(portal: str | None = None):
 		"birth_date": user_doc.birth_date.isoformat() if user_doc.birth_date else None,
 		"gender": user_doc.gender or None,
 		"roles": roles,
-		"permissions": collect_permissions(user_doc.name),
+		"permissions": collect_permissions(user_doc.name) + collect_capabilities(user_doc.name),
 		"login_option": option.key if option else settings.LOCAL_LOGIN_KEY,
 		"cookie_prefix": option.cookie_prefix if option else None,
-		"user_type": (picked.user_type or None) if picked else None,
 	}
 
 	profiles = collect_profiles(user_doc, roles)
