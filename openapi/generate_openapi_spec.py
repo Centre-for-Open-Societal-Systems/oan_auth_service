@@ -183,6 +183,10 @@ data(
 				example="911223344", nullable=True, description="National subscriber phone number"
 			),
 			"roles": ARR(S(), description="List of assigned roles"),
+			"permissions": ARR(
+				S(example="A2C Lead:read"),
+				description="`<DocType>:<right>` grants held through DocPerm on installed apps",
+			),
 			"profiles": OBJ(
 				{},
 				additionalProperties=True,

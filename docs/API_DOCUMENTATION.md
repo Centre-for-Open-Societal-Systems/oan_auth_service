@@ -672,6 +672,7 @@ Returns the profile, identity attributes, and assigned roles of the currently au
     "country_code": "+251",
     "phone_number": "911223344",
     "roles": ["Farmer"],
+    "permissions": ["Grievance:create", "Grievance:read"],
     "profiles": {
       "grievance": {
         "farmer_id": "FRM-00812",
@@ -700,9 +701,14 @@ Returns the profile, identity attributes, and assigned roles of the currently au
 | `country_code`  | `string` \| `null` | Extracted country calling code (e.g. `+251`).                                |
 | `phone_number`  | `string` \| `null` | Extracted national subscriber phone number (e.g. `911223344`).               |
 | `roles`         | `array[string]`    | Active roles assigned to the user.                                           |
+| `permissions`   | `array[string]`    | `<DocType>:<right>` grants held through DocPerm (see below).                 |
 | `login_option`  | `string`           | Login option the token came through: an `OAN IAM Service` key, or `local`.   |
 | `cookie_prefix` | `string` \| `null` | That option's IAM cookie prefix; `null` for `local`.                         |
 | `profiles`      | `object`           | Namespaced domain profiles supplied by installed apps via `on_user_profile`. |
+
+`permissions` covers the DocTypes of every installed app except Frappe, custom Permission Types
+included (for example `A2C Lead:work`). It reflects role permissions only: whether the user may
+open a particular record is still decided by the endpoint that serves it.
 
 ---
 
