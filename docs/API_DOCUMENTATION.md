@@ -701,7 +701,7 @@ Returns the profile, identity attributes, and assigned roles of the currently au
 | `country_code`  | `string` \| `null` | Extracted country calling code (e.g. `+251`).                                |
 | `phone_number`  | `string` \| `null` | Extracted national subscriber phone number (e.g. `911223344`).               |
 | `roles`         | `array[string]`    | Active roles assigned to the user.                                           |
-| `permissions`   | `array[string]`    | `<DocType>:<right>` grants held through DocPerm (see below).                 |
+| `permissions`   | `array[string]`    | `<DocType>:<right>` grants and `capability:<app>.<name>` facts (see below).  |
 | `login_option`  | `string`           | Login option the token came through: an `OAN IAM Service` key, or `local`.   |
 | `cookie_prefix` | `string` \| `null` | That option's IAM cookie prefix; `null` for `local`.                         |
 | `profiles`      | `object`           | Namespaced domain profiles supplied by installed apps via `on_user_profile`. |
@@ -710,6 +710,23 @@ Returns the profile, identity attributes, and assigned roles of the currently au
 included (for example `A2C Lead:work`). An app that checks a Frappe DocType adds it with the
 `oan_auth_permission_doctypes` hook in its `hooks.py` (for example `["Notification"]`). The list reflects role permissions only: whether the user may
 open a particular record is still decided by the endpoint that serves it.
+
+#### Capabilities
+
+A capability is a yes/no fact about a user that DocPerm cannot express, derived from an app's own
+records (for example whether the user sits on an officer desk). Each one the user holds is listed
+in `permissions` as `capability:<app>.<name>`, so a client checks it like any other entry.
+
+An app registers one with a predicate that takes the user id:
+
+```python
+oan_auth_capabilities = {"myapp.name": "myapp.permissions.predicate"}
+```
+
+It guards an endpoint with `require_capability("myapp.name")` from
+`oan_auth_service.api.utils`, which answers 403 to a user who does not hold it. The OpenAPI spec
+lists the names as `x-required-capabilities`. A predicate runs at most once per request and is not
+cached between requests; one that raises, and a name no app registers, count as not held.
 
 ---
 

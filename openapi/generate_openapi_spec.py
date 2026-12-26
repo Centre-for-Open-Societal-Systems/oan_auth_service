@@ -185,7 +185,7 @@ data(
 			"roles": ARR(S(), description="List of assigned roles"),
 			"permissions": ARR(
 				S(example="A2C Lead:read"),
-				description="`<DocType>:<right>` grants held through DocPerm on installed apps",
+				description="`<DocType>:<right>` grants held through DocPerm on installed apps, and `capability:<app>.<name>` facts",
 			),
 			"profiles": OBJ(
 				{},

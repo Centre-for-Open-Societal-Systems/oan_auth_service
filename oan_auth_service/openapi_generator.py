@@ -262,6 +262,8 @@ def build_openapi(
 					{key: value for key, value in requirement.items() if value}
 					for requirement in route["permissions"]
 				]
+			if route.get("capabilities"):
+				op["x-required-capabilities"] = list(route["capabilities"])
 			if route.get("security"):
 				op["security"] = [{route["security"]: []}]
 			elif security_for:

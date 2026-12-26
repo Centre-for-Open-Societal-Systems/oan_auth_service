@@ -102,6 +102,8 @@ def rest(
 			"response_types": response_types,
 			# What `require_permission` guards the handler with, for the spec and the gateway.
 			"permissions": tuple(getattr(fn, "required_permissions", ())),
+			# What `require_capability` guards the handler with, for the spec.
+			"capabilities": tuple(getattr(fn, "required_capabilities", ())),
 		}
 		_rules.append(Rule(path, endpoint=endpoint, methods=[m.upper() for m in methods]))
 		_path_auth[path] = (auth, roles)
