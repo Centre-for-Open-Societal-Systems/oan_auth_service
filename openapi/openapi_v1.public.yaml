@@ -10,8 +10,10 @@ info:
   contact:
     name: COSS - Centre for Open Societal Systems
 servers:
-- url: https://api.openagrinet.gov.et
-  description: APISIX API Gateway (Production)
+- url: http://localhost:9080
+  description: Local APISIX gateway
+- url: https://auth.openagrinet.org
+  description: Production Auth Gateway
 tags:
 - name: Authentication & Session
   description: User login, registration, and token lifecycle
@@ -249,7 +251,8 @@ paths:
       tags:
       - Password Recovery
       summary: Initiate password recovery
-      description: Initiate password recovery for an account via email reset link or SMS OTP code.
+      description: 'Initiate password recovery for an account: a numeric reset code is sent by email,
+        or by SMS for a phone-only account.'
       operationId: post_api_v1_auth_password_forgot
       responses:
         '200':
@@ -350,8 +353,8 @@ paths:
       tags:
       - Identity & Profile
       summary: Introspect current authenticated user
-      description: Introspect identity details, contact information, assigned roles, and app-specific
-        profiles for the authenticated user.
+      description: Introspect identity details, contact information, assigned roles, DocPerm permissions,
+        and app-specific profiles for the authenticated user.
       operationId: get_api_v1_auth_me
       responses:
         '200':
@@ -1034,9 +1037,11 @@ paths:
       tags:
       - Admin
       summary: 'Admin: create a role'
-      description: Create a role for this service. The name needs no service prefix; a role outside it is
-        managed by the other role endpoints once it exists on the service's Keycloak client, which this call
-        also creates it on. The role has no desk access and no permissions until you grant them.
+      description: 'Create a role for this service. The name needs no service prefix; a role outside it
+        is managed by the other role endpoints once it exists on the service''s Keycloak client, which
+        this call also creates it on. Idempotent: a role that already exists is not recreated but is still
+        created on the Keycloak client if missing. The role has no desk access and no permissions until
+        you grant them.'
       operationId: post_api_v1_admin_roles
       responses:
         '201':
@@ -1554,8 +1559,8 @@ paths:
       tags:
       - Admin
       summary: 'Admin: delete a role'
-      description: Delete a role created through this API. Roles that ship with an app, and roles still
-        held by a user, are refused.
+      description: Delete a role created through this API, with its permission rules and its role on the
+        Keycloak client. Roles that ship with an app, and roles still held by a user, are refused.
       operationId: delete_api_v1_admin_roles_role
       responses:
         '200':
@@ -2287,6 +2292,12 @@ components:
           items:
             type: string
           description: List of assigned roles
+        permissions:
+          type: array
+          items:
+            type: string
+            example: A2C Lead:read
+          description: '`<DocType>:<right>` grants held through DocPerm on installed apps'
         profiles:
           type: object
           properties: {}
@@ -2896,6 +2907,30 @@ components:
       - user_id
       - name
       title: UserPermissionRefSchema
+      type: object
+    AdminCredentialsSchema:
+      additionalProperties: false
+      properties:
+        realm:
+          description: Keycloak realm of the login option
+          minLength: 1
+          title: Realm
+          type: string
+        client_id:
+          description: The service's Keycloak client; also its admin client
+          minLength: 1
+          title: Client Id
+          type: string
+        client_secret:
+          description: Secret of that client; stored encrypted, never returned
+          minLength: 1
+          title: Client Secret
+          type: string
+      required:
+      - realm
+      - client_id
+      - client_secret
+      title: AdminCredentialsSchema
       type: object
     ListNotificationsSchema:
       properties:
@@ -3632,23 +3667,3 @@ components:
       - status
       - message
       description: Message-only confirmation response
-    AdminCredentialsSchema:
-      additionalProperties: false
-      properties:
-        realm:
-          description: Keycloak realm of the login option
-          minLength: 1
-          type: string
-        client_id:
-          description: The service's Keycloak client; also its admin client
-          minLength: 1
-          type: string
-        client_secret:
-          description: Secret of that client; stored encrypted, never returned
-          minLength: 1
-          type: string
-      required:
-      - realm
-      - client_id
-      - client_secret
-      type: object
