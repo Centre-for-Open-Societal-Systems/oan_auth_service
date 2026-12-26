@@ -354,9 +354,9 @@ paths:
       tags:
       - Identity & Profile
       summary: Introspect current authenticated user
-      description: Introspect identity details, contact information, assigned roles, and app-specific
-        profiles for the authenticated user. `user_type` is that of the login option named by `portal`,
-        or null.
+      description: Introspect identity details, contact information, assigned roles, DocPerm permissions,
+        and app-specific profiles for the authenticated user. `user_type` is that of the login option
+        named by `portal`, or null.
       operationId: get_api_v1_auth_me
       responses:
         '200':
@@ -2304,6 +2304,12 @@ components:
           type: string
           nullable: true
           description: User type of the login option named by `portal`, for picking a view
+        permissions:
+          type: array
+          items:
+            type: string
+            example: A2C Lead:read
+          description: '`<DocType>:<right>` grants held through DocPerm on installed apps'
         profiles:
           type: object
           properties: {}

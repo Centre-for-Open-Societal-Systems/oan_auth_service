@@ -9,6 +9,7 @@ import secrets
 
 import frappe
 from frappe import N_, _
+from frappe.permissions import get_role_permissions
 from frappe.rate_limiter import rate_limit
 from frappe.utils import cint
 from frappe.utils.password import passlibctx
@@ -993,6 +994,30 @@ def reset_password(new_password: str, key: str | None = None, usr: str | None = 
 	return success_response(message=result)
 
 
+# Keys of `get_role_permissions` that are not rights.
+_PERMISSION_FLAGS = frozenset({"has_if_owner_enabled", "if_owner"})
+
+
+def collect_permissions(user: str) -> list[str]:
+	"""Sorted `"<DocType>:<right>"` strings `user` holds through DocPerm on this site.
+
+	Covers the DocTypes of every installed app except Frappe itself (child tables excluded),
+	custom Permission Types included, so a client gates on the grants the endpoints check.
+	An app whose endpoints check a Frappe DocType names it in the `oan_auth_permission_doctypes` hook.
+	Role permissions only: which records a user may open is decided by the record checks.
+	"""
+	apps = [app for app in frappe.get_installed_apps() if app != "frappe"]
+	modules = frappe.get_all("Module Def", filters={"app_name": ["in", apps]}, pluck="name")
+	doctypes = set(frappe.get_all("DocType", filters={"module": ["in", modules], "istable": 0}, pluck="name"))
+	doctypes.update(frappe.get_hooks("oan_auth_permission_doctypes"))
+	return sorted(
+		f"{doctype}:{right}"
+		for doctype in doctypes
+		for right, granted in get_role_permissions(frappe.get_meta(doctype), user=user).items()
+		if granted and right not in _PERMISSION_FLAGS
+	)
+
+
 def collect_profiles(user_doc, roles: list[str]) -> dict:
 	"""Broadcast `on_user_profile` and gather each app's profile under its namespace.
 
@@ -1025,7 +1050,7 @@ def collect_profiles(user_doc, roles: list[str]) -> dict:
 	"/me",
 	methods=("GET",),
 	summary="Introspect current authenticated user",
-	description="Introspect identity details, contact information, assigned roles, and app-specific profiles for the authenticated user. `user_type` is that of the login option named by `portal`, or null.",
+	description="Introspect identity details, contact information, assigned roles, DocPerm permissions, and app-specific profiles for the authenticated user. `user_type` is that of the login option named by `portal`, or null.",
 )
 @validate_request(MeSchema)
 @handle_api_errors
@@ -1058,6 +1083,7 @@ def get_me(portal: str | None = None):
 		"birth_date": user_doc.birth_date.isoformat() if user_doc.birth_date else None,
 		"gender": user_doc.gender or None,
 		"roles": roles,
+		"permissions": collect_permissions(user_doc.name),
 		"login_option": option.key if option else settings.LOCAL_LOGIN_KEY,
 		"cookie_prefix": option.cookie_prefix if option else None,
 		"user_type": (picked.user_type or None) if picked else None,

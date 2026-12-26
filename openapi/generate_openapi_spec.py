@@ -187,6 +187,10 @@ data(
 				nullable=True,
 				description="User type of the login option named by `portal`, for picking a view",
 			),
+			"permissions": ARR(
+				S(example="A2C Lead:read"),
+				description="`<DocType>:<right>` grants held through DocPerm on installed apps",
+			),
 			"profiles": OBJ(
 				{},
 				additionalProperties=True,
