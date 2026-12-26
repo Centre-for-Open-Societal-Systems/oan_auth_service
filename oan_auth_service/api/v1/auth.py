@@ -997,11 +997,13 @@ def collect_permissions(user: str) -> list[str]:
 
 	Covers the DocTypes of every installed app except Frappe itself (child tables excluded),
 	custom Permission Types included, so a client gates on the grants the endpoints check.
+	An app whose endpoints check a Frappe DocType names it in the `oan_auth_permission_doctypes` hook.
 	Role permissions only: which records a user may open is decided by the record checks.
 	"""
 	apps = [app for app in frappe.get_installed_apps() if app != "frappe"]
 	modules = frappe.get_all("Module Def", filters={"app_name": ["in", apps]}, pluck="name")
-	doctypes = frappe.get_all("DocType", filters={"module": ["in", modules], "istable": 0}, pluck="name")
+	doctypes = set(frappe.get_all("DocType", filters={"module": ["in", modules], "istable": 0}, pluck="name"))
+	doctypes.update(frappe.get_hooks("oan_auth_permission_doctypes"))
 	return sorted(
 		f"{doctype}:{right}"
 		for doctype in doctypes

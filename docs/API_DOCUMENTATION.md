@@ -707,7 +707,8 @@ Returns the profile, identity attributes, and assigned roles of the currently au
 | `profiles`      | `object`           | Namespaced domain profiles supplied by installed apps via `on_user_profile`. |
 
 `permissions` covers the DocTypes of every installed app except Frappe, custom Permission Types
-included (for example `A2C Lead:work`). It reflects role permissions only: whether the user may
+included (for example `A2C Lead:work`). An app that checks a Frappe DocType adds it with the
+`oan_auth_permission_doctypes` hook in its `hooks.py` (for example `["Notification"]`). The list reflects role permissions only: whether the user may
 open a particular record is still decided by the endpoint that serves it.
 
 ---
