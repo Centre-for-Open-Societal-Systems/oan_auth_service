@@ -215,12 +215,6 @@ def get_principal(token: str, service) -> dict:
 			principal[claim] = fetched[claim]
 		else:
 			principal.pop(claim, None)
-	try:
-		if not hasattr(frappe.local, "_iam_full_principal"):
-			frappe.local._iam_full_principal = {}
-		frappe.local._iam_full_principal[token] = principal
-	except Exception:
-		pass
 	frappe.cache.set_value(key, principal, expires_in_sec=seconds_until_expiry(token))
 	return principal
 
