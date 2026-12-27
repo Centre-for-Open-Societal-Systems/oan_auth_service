@@ -439,12 +439,10 @@ def _full_principal(service, token: str) -> dict:
 	if with_details is not None and token in with_details:
 		return with_details[token]
 
-	local_cache = getattr(frappe.local, "_iam_full_principal", None) or {}
-	principal = local_cache.get(token)
-
 	try:
-		if principal is None:
-			principal = iam_tokens.fetch_principal(token, service)
+		# Not `fetch_principal`: it returns only what IAM answers. `get_principal` also holds the
+		# token's own claims, cached or not, so hooks see the same claims on every request.
+		principal = iam_tokens.get_principal(token, service)
 		principal = iam_tokens.with_logged_in_user(service, token, principal)
 	except iam_tokens.IAMUnavailableError:
 		frappe.local.response["message"] = _("Identity service unavailable")
