@@ -19,14 +19,7 @@ IAM_FIELDS = ("base_url", "provider_id", "issuer", "client_id", "application", "
 
 
 class OANIAMService(Document):
-	"""One login option on the login page.
-
-	These rows are trust configuration: bearer tokens are sent to `base_url`,
-	`issuer` decides which tokens are accepted, `application` and
-	`default_roles` decide which roles are granted. Who may start a login (and
-	where it returns to) is controlled at the gateway. DocPerm is System Manager only, and
-	the admin API never exposes this doctype (see api/v1/admin.py).
-	"""
+	"""One login option on the login page. Trust configuration: System Manager only."""
 
 	def validate(self):
 		self.key = (self.key or "").strip()

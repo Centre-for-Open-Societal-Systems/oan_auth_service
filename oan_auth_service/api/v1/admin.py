@@ -1,7 +1,10 @@
 """Admin user, role and permission endpoints, under `/api/v1/admin`. Rules: docs/ADMIN_API_RULES.md."""
 
+import functools
+import random
 import secrets
 import string
+import time
 
 import frappe
 from frappe import N_, _
@@ -20,9 +23,16 @@ from frappe.utils.password import set_encrypted_password
 from pydantic import BaseModel, Field, field_validator
 
 from oan_auth_service.api import keycloak_roles, permission_rules, tokens
-from oan_auth_service.api.iam_users import is_delegated_user
+from oan_auth_service.api.iam_users import (
+	is_delegated_user,
+	resolve_user,
+	sync_profile,
+	sync_roles,
+	user_name_for_sub,
+)
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
+	LoginEmail,
 	PageParams,
 	SafeEmail,
 	assemble_phone_number,
@@ -77,7 +87,7 @@ class AdminCreateUserSchema(BaseModel):
 	model_config = {"extra": "allow"}
 
 	full_name: str = Field(..., min_length=1, max_length=140)
-	email: SafeEmail | None = None
+	email: LoginEmail = None
 	phone_number: str | None = Field(
 		default=None,
 		description="E.164 number, or national digits when country_code is provided.",
@@ -89,6 +99,21 @@ class AdminCreateUserSchema(BaseModel):
 	)
 
 	_temporary_password = field_validator("temporary_password")(_check_temporary_password)
+
+
+class AdminEnsureDelegatedUserSchema(BaseModel):
+	model_config = {"extra": "forbid"}
+
+	realm: str = Field(..., min_length=1, description="Keycloak realm of the login option")
+	client_id: str = Field(..., min_length=1, description="The service's Keycloak client (Application)")
+	sub: str = Field(..., min_length=1, description="The user's id in the identity provider (token `sub`)")
+	username: str | None = None
+	email: str | None = None
+	first_name: str | None = None
+	last_name: str | None = None
+	roles: list[str] | str | None = Field(
+		default=None, description="Client roles the user holds; applied only when the user is created"
+	)
 
 
 class AdminListUsersSchema(PageParams):
@@ -106,7 +131,7 @@ class AdminListUsersSchema(PageParams):
 class AdminUpdateUserSchema(UserRefSchema):
 	first_name: str | None = Field(default=None, min_length=1, max_length=140)
 	last_name: str | None = Field(default=None, max_length=140)
-	email: SafeEmail | None = Field(default=None, description="Empty string or null clears it")
+	email: LoginEmail = Field(default=None, description="Empty string or null clears it")
 	phone_number: str | None = Field(default=None, description="Empty string or null clears it")
 	country_code: str | None = None
 	enabled: bool | None = None
@@ -319,6 +344,22 @@ def _guard_role_change(user: str) -> None:
 		frappe.throw(_(_DELEGATED_ROLES_MESSAGE), frappe.PermissionError)
 
 
+def _login_options(realm: str, client_id: str) -> list:
+	"""The enabled login options of `realm` whose Application is `client_id`, or 404."""
+	suffix = f"/realms/{realm}"
+	matches = [
+		s
+		for s in settings.iam_services()
+		if s.application == client_id and (s.issuer or "").rstrip("/").endswith(suffix)
+	]
+	if not matches:
+		frappe.throw(
+			_("No login option for realm {0} with application {1}.").format(realm, client_id),
+			frappe.DoesNotExistError,
+		)
+	return matches
+
+
 def _validate_roles(roles: list[str]) -> list[str]:
 	"""Check every role exists and the caller may grant it."""
 	for r in roles:
@@ -349,22 +390,6 @@ def _assert_unique(field: str, value: str, user: str, message: str) -> None:
 
 def _contacts_of(user: str) -> list[str]:
 	return frappe.get_all("Contact", filters={"user": user}, pluck="name")
-
-
-def _roles_by_user(users: list[str]) -> dict[str, list[str]]:
-	"""Granted roles of every user in `users`, from one query, in `tokens.resolve_roles` form."""
-	has_role = frappe.qb.DocType("Has Role")
-	rows = (
-		frappe.qb.from_(has_role)
-		.select(has_role.parent, has_role.role)
-		.where((has_role.parenttype == "User") & has_role.parent.isin(users or [""]))
-		.run()
-	)
-	out: dict[str, list[str]] = {u: [] for u in users}
-	for parent, role in rows:
-		if role not in _AMBIENT_ROLES:
-			out[parent].append(role)
-	return {u: sorted(set(r)) for u, r in out.items()}
 
 
 def _user_summary(row, roles: list[str] | None = None) -> dict:
@@ -471,7 +496,20 @@ def list_users(
 		.run(as_dict=True)
 	)
 
-	roles = _roles_by_user([r.name for r in rows])
+	# Granted roles of every listed user from one query, in `tokens.resolve_roles` form.
+	names = [r.name for r in rows]
+	has_role = frappe.qb.DocType("Has Role")
+	granted = (
+		frappe.qb.from_(has_role)
+		.select(has_role.parent, has_role.role)
+		.where((has_role.parenttype == "User") & has_role.parent.isin(names or [""]))
+		.run()
+	)
+	roles: dict[str, set[str]] = {n: set() for n in names}
+	for parent, role in granted:
+		if role not in _AMBIENT_ROLES:
+			roles[parent].add(role)
+	roles = {n: sorted(r) for n, r in roles.items()}
 	return success_response(
 		data=[_user_summary(r, roles[r.name]) for r in rows], pagination=page_meta(total, page, page_size)
 	)
@@ -526,6 +564,50 @@ def create_user(
 	if generated:
 		data["temporary_password"] = pwd
 	return success_response(data=data, message=_("User created"))
+
+
+@route(
+	"/delegated-users",
+	methods=("POST",),
+	summary="Admin: ensure a delegated user exists",
+	description="Create the local account that an identity-provider user would get at first sign-in, on every login option of `realm` whose Application is `client_id`. An account that already exists is left unchanged, so the call is safe to repeat. A new account gets the service roles in `roles` and the option's default roles; the next sign-in syncs them again. Answers 404 when no login option matches.",
+)
+@validate_request(AdminEnsureDelegatedUserSchema)
+@handle_api_errors
+@require_rule("User", "create")
+def ensure_delegated_user(
+	realm: str,
+	client_id: str,
+	sub: str,
+	username: str | None = None,
+	email: str | None = None,
+	first_name: str | None = None,
+	last_name: str | None = None,
+	roles: list[str] | str | None = None,
+):
+	services = _login_options(realm, client_id)
+	granted = [r for r in parse_multi_value(roles) if _role_in_scope(r)]
+	principal = {
+		"sub": sub,
+		"preferred_username": username,
+		"email": email,
+		"given_name": first_name,
+		"family_name": last_name,
+		"client_roles": {client_id: granted},
+	}
+
+	results = []
+	for service in services:
+		user = user_name_for_sub(sub, service.key)
+		created = not frappe.db.exists("User", user)
+		if created:
+			resolve_user(principal, service)
+			sync_profile(user, principal)
+			sync_roles(user, principal, service)
+			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+		results.append({"login_option": service.key, "user": user, "created": created})
+
+	return success_response(data={"users": results})
 
 
 @route(
@@ -807,6 +889,40 @@ def remove_role(user_id: str, role: str):
 _RESERVED_ROLES = frozenset((*_AMBIENT_ROLES, "Administrator", "System Manager"))
 
 
+_CONFLICT_PGCODES = ("40001", "40P01")  # serialization failure, deadlock
+_CONFLICT_RETRIES = 3
+
+
+def _is_write_conflict(exc: Exception) -> bool:
+	"""A concurrent transaction made this one fail, so running it again can succeed."""
+	return (
+		getattr(exc, "pgcode", None) in _CONFLICT_PGCODES
+		or isinstance(exc, frappe.QueryDeadlockError)
+		or (exc.args and exc.args[0] == 1213)  # MariaDB deadlock
+	)
+
+
+def _retry_on_conflict(fn):
+	"""Run `fn` again, in a fresh transaction, when a concurrent write makes it fail.
+
+	Removing permission rules rewrites every rule of the doctype, so two role deletes on one doctype can collide
+	under Postgres' snapshot isolation. The failed attempt is rolled back first, so nothing is half done.
+	"""
+
+	@functools.wraps(fn)
+	def wrapper(*args, **kwargs):
+		for attempt in range(_CONFLICT_RETRIES):
+			try:
+				return fn(*args, **kwargs)
+			except Exception as exc:
+				if attempt == _CONFLICT_RETRIES - 1 or not _is_write_conflict(exc):
+					raise
+				frappe.db.rollback()
+				time.sleep(random.uniform(0.05, 0.25) * (attempt + 1))
+
+	return wrapper
+
+
 def _scoped_role(role: str) -> str:
 	"""Return `role` if it is a service role that exists, else raise."""
 	role = role.strip()
@@ -865,33 +981,6 @@ def list_permissions(role: str | None = None, doctype: str | None = None):
 	return success_response(data=rows)
 
 
-def _ensure_custom_docperm(doctype: str, role: str, permlevel: int = 0) -> None:
-	"""Create a Custom DocPerm row if missing, with ignore_permissions=True after @require_rule.
-
-	Mirrors `frappe.permissions.add_permission`, whose `.save()` cannot skip the doctype
-	permission check (System Manager only); diff against it when upgrading Frappe. Callers
-	must have scoped `doctype` and `role` with `_scoped_doctype` and `_scoped_role`.
-	"""
-	setup_custom_perms(doctype)
-	if frappe.db.exists(
-		"Custom DocPerm", {"parent": doctype, "role": role, "permlevel": permlevel, "if_owner": 0}
-	):
-		return
-	frappe.get_doc(
-		{
-			"doctype": "Custom DocPerm",
-			"__islocal": 1,
-			"parent": doctype,
-			"parenttype": "DocType",
-			"parentfield": "permissions",
-			"role": role,
-			"permlevel": permlevel,
-			"read": 1,
-		}
-	).insert(ignore_permissions=True)
-	validate_permissions_for_doctype(doctype)
-
-
 @route(
 	"/permissions",
 	methods=("PUT",),
@@ -907,7 +996,26 @@ def set_permissions(role: str, doctype: str, permissions: dict[str, bool], perml
 	if unknown := [p for p in permissions if p not in RIGHTS]:
 		frappe.throw(_("Unknown rights: {0}").format(", ".join(unknown)), frappe.ValidationError)
 
-	_ensure_custom_docperm(doctype, role, permlevel)
+	# Mirrors `frappe.permissions.add_permission`, whose `.save()` cannot skip the doctype
+	# permission check (System Manager only); diff against it when upgrading Frappe. `doctype`
+	# and `role` were scoped above, and @require_rule has already authorised the caller.
+	setup_custom_perms(doctype)
+	if not frappe.db.exists(
+		"Custom DocPerm", {"parent": doctype, "role": role, "permlevel": permlevel, "if_owner": 0}
+	):
+		frappe.get_doc(
+			{
+				"doctype": "Custom DocPerm",
+				"__islocal": 1,
+				"parent": doctype,
+				"parenttype": "DocType",
+				"parentfield": "permissions",
+				"role": role,
+				"permlevel": permlevel,
+				"read": 1,
+			}
+		).insert(ignore_permissions=True)
+		validate_permissions_for_doctype(doctype)
 	rules = frappe.db.count("Custom DocPerm", {"parent": doctype, "role": role, "permlevel": permlevel})
 	if rules > 1:
 		frappe.throw(
@@ -934,6 +1042,7 @@ def set_permissions(role: str, doctype: str, permissions: dict[str, bool], perml
 @validate_request(DeletePermissionSchema)
 @handle_api_errors
 @require_rule("Custom DocPerm", "delete")
+@_retry_on_conflict
 def delete_permission(role: str, doctype: str, permlevel: int = 0, **kwargs):
 	role = _scoped_role(role)
 	doctype = _scoped_doctype(doctype)
@@ -995,7 +1104,7 @@ def _role_row(role: str) -> dict:
 	methods=("POST",),
 	status=201,
 	summary="Admin: create a role",
-	description="Create a role for this service. The name needs no service prefix; a role outside it is managed by the other role endpoints once it exists on the service's Keycloak client, which this call also creates it on. The role has no desk access and no permissions until you grant them.",
+	description="Create a role for this service. The name needs no service prefix; a role outside it is managed by the other role endpoints once it exists on the service's Keycloak client, which this call also creates it on. Idempotent: a role that already exists is not recreated but is still created on the Keycloak client if missing. The role has no desk access and no permissions until you grant them.",
 )
 @validate_request(AdminCreateRoleSchema)
 @handle_api_errors
@@ -1004,15 +1113,18 @@ def create_role(role: str):
 	role = role.strip()
 	if not role or role in _RESERVED_ROLES:
 		frappe.throw(_("Role '{0}' cannot be created").format(role), frappe.ValidationError)
-	if frappe.db.exists("Role", role):
-		frappe.throw(_("Role '{0}' already exists").format(role), frappe.DuplicateEntryError)
-
-	doc = frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0, "is_custom": 1})
-	doc.insert(ignore_permissions=True)
-	# Before the commit: if Keycloak refuses, the request rolls the Frappe role back too.
+	existed = frappe.db.exists("Role", role)
+	if not existed:
+		doc = frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0, "is_custom": 1})
+		doc.insert(ignore_permissions=True)
+	# A role already in Frappe is still mirrored, so a retry repairs one missing from Keycloak.
+	# Before the commit: if Keycloak refuses, the request rolls a new Frappe role back too.
 	keycloak = keycloak_roles.sync_role(role)
 	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
-	return success_response(data={**_role_row(role), "keycloak": keycloak}, message=_("Role created"))
+	return success_response(
+		data={**_role_row(role), "keycloak": keycloak},
+		message=_("Role already existed; mirrored to Keycloak") if existed else _("Role created"),
+	)
 
 
 @route(
@@ -1054,11 +1166,12 @@ def update_role(role: str, disabled: bool):
 	"/roles/<role>",
 	methods=("DELETE",),
 	summary="Admin: delete a role",
-	description="Delete a role created through this API. Roles that ship with an app, and roles still held by a user, are refused.",
+	description="Delete a role created through this API, with its permission rules and its role on the Keycloak client. Roles that ship with an app, and roles still held by a user, are refused.",
 )
 @validate_request(RoleNameSchema)
 @handle_api_errors
 @require_rule("Role", "delete")
+@_retry_on_conflict
 def delete_role(role: str):
 	role = _scoped_role(role)
 	if not frappe.db.get_value("Role", role, "is_custom"):
@@ -1068,7 +1181,15 @@ def delete_role(role: str):
 			_("Role '{0}' is held by {1} user(s); revoke it first.").format(role, held),
 			frappe.ValidationError,
 		)
+	# Frappe refuses to delete a role that Custom DocPerm rows still link to. They go in this transaction, so the
+	# caller needs no request per rule and a failure leaves the role and its rules as they were.
+	doctypes = set()
+	for row in frappe.get_all("Custom DocPerm", {"role": role}, ["name", "parent"]):
+		frappe.delete_doc("Custom DocPerm", row.name, ignore_permissions=True, force=True)
+		doctypes.add(row.parent)
 	frappe.delete_doc("Role", role, ignore_permissions=True)
+	for doctype in doctypes:
+		frappe.db.after_commit.add(lambda doctype=doctype: frappe.clear_cache(doctype=doctype))
 	keycloak = keycloak_roles.sync_role(role, delete=True)
 	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
 	return success_response(data={"role": role, "keycloak": keycloak}, message=_("Role deleted"))
@@ -1090,13 +1211,6 @@ _USER_PERMISSION_FIELDS = [
 ]
 
 
-def _user_permissions(user: str) -> list[dict]:
-	rows = frappe.get_all(
-		"User Permission", filters={"user": user}, fields=_USER_PERMISSION_FIELDS, order_by="creation asc"
-	)
-	return [r for r in rows if _doctype_in_scope(r.allow)]
-
-
 @route(
 	"/users/<user_id>/user-permissions",
 	methods=("GET",),
@@ -1108,7 +1222,10 @@ def _user_permissions(user: str) -> list[dict]:
 @require_rule("User Permission", "read")
 def list_user_permissions(user_id: str):
 	user = _resolve_target(user_id)
-	return success_response(data=_user_permissions(user))
+	rows = frappe.get_all(
+		"User Permission", filters={"user": user}, fields=_USER_PERMISSION_FIELDS, order_by="creation asc"
+	)
+	return success_response(data=[r for r in rows if _doctype_in_scope(r.allow)])
 
 
 @route(

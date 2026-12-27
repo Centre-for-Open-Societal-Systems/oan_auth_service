@@ -401,17 +401,28 @@ class TestIAMDelegatedLogin(unittest.TestCase):
 			self._authenticate(token)
 		self.assertEqual(self.iam.calls, 1)
 
-	def test_azp_mismatch_is_rejected_without_iam_call(self):
+	def test_azp_mismatch_on_default_roles_row_is_rejected_without_iam_call(self):
+		frappe.db.set_value("OAN IAM Service", BENE, "client_id", "bene-portal")
+		frappe.db.commit()  # nosemgrep: frappe-manual-commit
+		frappe.cache.delete_keys("oan_auth:iam_")
+
+		for claims in ({"azp": "other-app"}, {}):
+			token = self.iam.issue(self._sub(BENE), {}, iss=BENE_ISS, base_url=BENE_URL, **claims)
+			with self.assertRaises(frappe.AuthenticationError):
+				self._authenticate(token)
+		self.assertEqual(self.iam.calls, 0)
+
+		self._authenticate(
+			self.iam.issue(self._sub(BENE), {}, iss=BENE_ISS, base_url=BENE_URL, azp="bene-portal")
+		)
+		self.assertEqual(self.iam.calls, 1)
+
+	def test_azp_is_not_checked_on_row_without_default_roles(self):
 		frappe.db.set_value("OAN IAM Service", STAFF, "client_id", "staff-portal")
 		frappe.db.commit()  # nosemgrep: frappe-manual-commit
 		frappe.cache.delete_keys("oan_auth:iam_")
 
-		for claims in ({"azp": "agent-portal"}, {}):
-			with self.assertRaises(frappe.AuthenticationError):
-				self._authenticate(self.iam.issue(self._sub(), **claims))
-		self.assertEqual(self.iam.calls, 0)
-
-		self._authenticate(self.iam.issue(self._sub(), azp="staff-portal"))
+		self._authenticate(self.iam.issue(self._sub(), azp="a2c-service"))
 		self.assertEqual(self.iam.calls, 1)
 
 	def test_expired_token_is_refused_without_iam_call(self):

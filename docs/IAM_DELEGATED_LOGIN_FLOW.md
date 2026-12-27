@@ -123,7 +123,7 @@ sequenceDiagram
 14. Token source in the middleware, in order: Bearer header; else the first `<cookie_prefix>X-Access-Token` cookie found, trying each enabled row's `cookie_prefix` in `sort_order`; else exempt path continues as guest, any other path `401`.
 15. `iam_tokens.peek_issuer` reads `iss` **unverified**, only to route:
     - `iss == settings.issuer()` (site name or `jwt_issuer`): own token, verified in-process
-    - anything else: delegated. The enabled row whose `issuer` equals `iss` exactly is chosen; no match is `401` with no IAM call. If the row has `client_id`, the unverified `azp` must equal it, else `401` with no IAM call
+    - anything else: delegated. The enabled row whose `issuer` equals `iss` exactly is chosen; no match is `401` with no IAM call. If the row has `default_roles` and a `client_id`, the unverified `azp` must equal it, else `401` with no IAM call
 16. `get_principal(token, row)`:
     - cache key `oan_auth:iam_principal:{key}:{sha256(token)}`; a hit skips IAM. The row lookup runs first, so a disabled row's cached tokens are refused too
     - miss: fail if the row's `base_url` is not `https` (loopback excepted, no opt-out); else `GET {base_url}/auth/get_user_profile`, Bearer, 5 s timeout, `allow_redirects=False`
@@ -274,7 +274,7 @@ Redirect reasons on `/login?reason=`:
 
 Other:
 
-- **Every IAM token gets `401` from the API** - no enabled `OAN IAM Service` row has `issuer` equal to the token's `iss` (exact, trailing slash included), the row's `client_id` differs from the token's `azp`, or its `base_url` is not `https`. Error Log has `IAM base_url is not https`.
+- **Every IAM token gets `401` from the API** - no enabled `OAN IAM Service` row has `issuer` equal to the token's `iss` (exact, trailing slash included), a row with `default_roles` has a `client_id` that differs from the token's `azp`, or its `base_url` is not `https`. Error Log has `IAM base_url is not https`.
 - **Login completes, UI shows app, API returns `401`** - principal has no role under the row's `application` and the row has no `default_roles`, or none of the role names exist in Frappe. Error Log: `IAM token has no roles for application`. Check the application values match and role names match Frappe `Role` names exactly.
 - **`503 Identity service unavailable`** - IAM unreachable, timed out (5 s) or answered 5xx. Logged once a minute. The UI should retry, not sign the user out.
 - **Refresh silently fails and user is signed out** - `X-Session-Id` or `X-Access-Token` cookie missing, or IAM's refresh token expired.

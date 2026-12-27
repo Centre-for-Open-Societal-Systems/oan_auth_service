@@ -252,7 +252,8 @@ paths:
       tags:
       - Password Recovery
       summary: Initiate password recovery
-      description: Initiate password recovery for an account via email reset link or SMS OTP code.
+      description: 'Initiate password recovery for an account: a numeric reset code is sent by email,
+        or by SMS for a phone-only account.'
       operationId: post_api_v1_auth_password_forgot
       responses:
         '200':
@@ -353,8 +354,8 @@ paths:
       tags:
       - Identity & Profile
       summary: Introspect current authenticated user
-      description: Introspect identity details, contact information, assigned roles, and app-specific
-        profiles for the authenticated user.
+      description: Introspect identity details, contact information, assigned roles, DocPerm permissions
+        and capabilities, and app-specific profiles for the authenticated user.
       operationId: get_api_v1_auth_me
       responses:
         '200':
@@ -661,6 +662,56 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/AdminCreateUserRequest'
+  /api/v1/admin/delegated-users:
+    post:
+      tags:
+      - Admin
+      summary: 'Admin: ensure a delegated user exists'
+      description: Create the local account that an identity-provider user would get at first sign-in,
+        on every login option of `realm` whose Application is `client_id`. An account that already exists
+        is left unchanged, so the call is safe to repeat. A new account gets the service roles in `roles`
+        and the option's default roles; the next sign-in syncs them again. Answers 404 when no login option
+        matches.
+      operationId: post_api_v1_admin_delegated_users
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '400':
+          description: Validation or Client Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '401':
+          description: Unauthorized / Authentication Required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+        '403':
+          description: Caller lacks System Manager / Administrator, or the target account is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StandardErrorResponse'
+      security:
+      - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminEnsureDelegatedUserSchema'
   /api/v1/admin/users/{user_id}:
     get:
       tags:
@@ -987,9 +1038,11 @@ paths:
       tags:
       - Admin
       summary: 'Admin: create a role'
-      description: Create a role for this service. The name needs no service prefix; a role outside it is
-        managed by the other role endpoints once it exists on the service's Keycloak client, which this call
-        also creates it on. The role has no desk access and no permissions until you grant them.
+      description: 'Create a role for this service. The name needs no service prefix; a role outside it
+        is managed by the other role endpoints once it exists on the service''s Keycloak client, which
+        this call also creates it on. Idempotent: a role that already exists is not recreated but is still
+        created on the Keycloak client if missing. The role has no desk access and no permissions until
+        you grant them.'
       operationId: post_api_v1_admin_roles
       responses:
         '201':
@@ -1507,8 +1560,8 @@ paths:
       tags:
       - Admin
       summary: 'Admin: delete a role'
-      description: Delete a role created through this API. Roles that ship with an app, and roles still
-        held by a user, are refused.
+      description: Delete a role created through this API, with its permission rules and its role on the
+        Keycloak client. Roles that ship with an app, and roles still held by a user, are refused.
       operationId: delete_api_v1_admin_roles_role
       responses:
         '200':
@@ -2240,6 +2293,13 @@ components:
           items:
             type: string
           description: List of assigned roles
+        permissions:
+          type: array
+          items:
+            type: string
+            example: A2C Lead:read
+          description: '`<DocType>:<right>` grants held through DocPerm on installed apps, and `capability:<app>.<name>`
+            facts'
         profiles:
           type: object
           properties: {}
@@ -2538,6 +2598,64 @@ components:
       - return_url
       title: IAMLoginSchema
       type: object
+    AdminEnsureDelegatedUserSchema:
+      additionalProperties: false
+      properties:
+        realm:
+          description: Keycloak realm of the login option
+          minLength: 1
+          title: Realm
+          type: string
+        client_id:
+          description: The service's Keycloak client (Application)
+          minLength: 1
+          title: Client Id
+          type: string
+        sub:
+          description: The user's id in the identity provider (token `sub`)
+          minLength: 1
+          title: Sub
+          type: string
+        username:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Username
+        email:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Email
+        first_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: First Name
+        last_name:
+          anyOf:
+          - type: string
+          - type: 'null'
+          default: null
+          title: Last Name
+        roles:
+          anyOf:
+          - items:
+              type: string
+            type: array
+          - type: string
+          - type: 'null'
+          default: null
+          description: Client roles the user holds; applied only when the user is created
+          title: Roles
+      required:
+      - realm
+      - client_id
+      - sub
+      title: AdminEnsureDelegatedUserSchema
+      type: object
     PermissionQuerySchema:
       properties:
         role:
@@ -2716,6 +2834,30 @@ components:
       - name
       title: UserPermissionRefSchema
       type: object
+    AdminCredentialsSchema:
+      additionalProperties: false
+      properties:
+        realm:
+          description: Keycloak realm of the login option
+          minLength: 1
+          title: Realm
+          type: string
+        client_id:
+          description: The service's Keycloak client; also its admin client
+          minLength: 1
+          title: Client Id
+          type: string
+        client_secret:
+          description: Secret of that client; stored encrypted, never returned
+          minLength: 1
+          title: Client Secret
+          type: string
+      required:
+      - realm
+      - client_id
+      - client_secret
+      title: AdminCredentialsSchema
+      type: object
     ListNotificationsSchema:
       properties:
         page:
@@ -2823,6 +2965,7 @@ components:
         email:
           type: string
           format: email
+          maxLength: 140
           nullable: true
           description: Login email address
         phone_number:
@@ -2965,6 +3108,7 @@ components:
         email:
           type: string
           format: email
+          maxLength: 140
           nullable: true
           description: Login email
         phone_number:
@@ -3008,6 +3152,7 @@ components:
         email:
           type: string
           format: email
+          maxLength: 140
           nullable: true
           description: Empty or null clears it
         phone_number:
@@ -3441,23 +3586,3 @@ components:
       - status
       - message
       description: Message-only confirmation response
-    AdminCredentialsSchema:
-      additionalProperties: false
-      properties:
-        realm:
-          description: Keycloak realm of the login option
-          minLength: 1
-          type: string
-        client_id:
-          description: The service's Keycloak client; also its admin client
-          minLength: 1
-          type: string
-        client_secret:
-          description: Secret of that client; stored encrypted, never returned
-          minLength: 1
-          type: string
-      required:
-      - realm
-      - client_id
-      - client_secret
-      type: object

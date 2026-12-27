@@ -33,6 +33,7 @@ Only roles, doctypes and users of the calling service are visible.
 - `DELETE /users/{id}` removes the account and its refresh tokens for good. It does not touch the records consuming apps linked to the user in `on_user_registered`, which may be left pointing at a deleted user, so prefer disabling with `PATCH {"enabled": false}`. It is refused for `Administrator`, the caller's own account, and accounts other records link to.
 - A user keeps at least one of email and phone number. Create requires one, and PATCH refuses to clear both, which would leave an account nobody can sign in to or recover.
 - Creating a user issues a temporary password the user must replace at first sign-in. No tokens are issued.
+- `POST /delegated-users {realm, client_id, sub, username, email, first_name, last_name, roles}` creates the delegated account that first sign-in would create, so identity governance can provision a user when their roles change. It needs `create` permission on `User`. It is keyed on the login option and `sub`, so an existing account is left unchanged and the call is safe to repeat. Only in-scope roles from `roles` are applied; the next sign-in syncs roles from the identity provider. Login hooks run at first sign-in, not here. 404 when no login option matches the realm and Application.
 
 ## Role permissions
 

@@ -73,6 +73,7 @@ All require a bearer token for a user holding `System Manager` or `Administrator
 | -------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `GET`    | `/api/v1/admin/users`                              | List users (`search`, `email`, `phone_number`, `role`, `enabled`, `page`, `page_size`)     |
 | `POST`   | `/api/v1/admin/users`                              | Onboard a user with a temporary password; `201`, no tokens                                 |
+| `POST`   | `/api/v1/admin/delegated-users`                    | Ensure the account of an identity-provider user exists (idempotent)                        |
 | `GET`    | `/api/v1/admin/users/{id}`                         | User details, roles and app profiles                                                       |
 | `DELETE` | `/api/v1/admin/users/{id}`                         | Permanently delete a user (prefer disabling)                                               |
 | `PATCH`  | `/api/v1/admin/users/{id}`                         | Change name, login email, mobile; `{"enabled": false}` disables and revokes refresh tokens |

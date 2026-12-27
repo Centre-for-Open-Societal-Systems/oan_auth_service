@@ -79,7 +79,7 @@ sequenceDiagram
     UI->>OAN: request, Authorization: Bearer token (no browser cookies)
     OAN->>OAN: peek unverified iss
     OAN->>DB: row whose issuer == iss (unknown: 401, no IAM call)
-    OAN->>OAN: row client_id set: azp must match (else 401)
+    OAN->>OAN: row has default_roles and client_id: azp must match (else 401)
     OAN->>DB: cache oan_auth:iam_principal:agent:{sha256(token)}
     OAN->>IAM: on miss: GET /auth/get_user_profile (Bearer)
     IAM->>IDP: JWKS of the issuer (IAM caches it)
@@ -148,7 +148,7 @@ The local option is not in the diagram: its form posts to the existing `POST /ap
 13. The UI proxy forwards with `Authorization: Bearer <token>` and no browser cookies, as today.
 14. `peek_issuer` reads `iss` unverified. `iss == settings.issuer()`: own token, unchanged.
 15. Otherwise the row whose `issuer` equals `iss`. No match: `401` with no IAM call. This is strict: IAM accepts any issuer in its own `login_providers` table and skips `aud`, so this app's `issuer` field is what separates staff, agent and beneficiary tokens.
-16. Row has `client_id`: the unverified `azp` must equal it, else `401` with no IAM call. Safe to read unverified because IAM verifies the same token next.
+16. Row has `default_roles` and `client_id`: the unverified `azp` must equal it, else `401` with no IAM call. Safe to read unverified because IAM verifies the same token next.
 17. Cache `oan_auth:iam_principal:{key}:{sha256(token)}`. A hit skips IAM. The issuer lookup runs first, so a disabled row cuts off its tokens at once, cached ones included.
 18. Miss: `GET {base_url}/auth/get_user_profile`, Bearer, 5 s timeout. IAM finds the issuer in its table, verifies signature, `iss` and `exp` against the provider's JWKS, and returns the principal.
 19. Principal cached until the token's `exp`. IAM also accepts the token until `exp`, so this adds no revocation lag.

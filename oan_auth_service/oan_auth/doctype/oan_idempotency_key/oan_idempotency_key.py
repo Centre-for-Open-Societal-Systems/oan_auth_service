@@ -7,12 +7,7 @@ BATCH_SIZE = 2000
 
 
 class OANIdempotencyKey(Document):
-	"""A request that has been answered once, kept so a retry gets the same answer.
-
-	Written by `api.idempotency.idempotent`, in the same transaction as the endpoint's
-	own writes: both are committed or both are rolled back. The `permissions` array in
-	the doctype JSON is deliberately empty, so nothing else can read or write it.
-	"""
+	"""A request answered once, kept so a retry gets the same answer. No role may read or write it."""
 
 
 def retention_hours() -> int:
@@ -30,13 +25,7 @@ def set_lock_wait(seconds: int | None) -> int | None:
 
 
 def purge_expired() -> None:
-	"""Delete rows older than the retention, a batch at a time. Runs hourly.
-
-	One `DELETE` over millions of rows is a long transaction that holds locks and swells
-	the binlog and undo log. Each batch commits on its own, so the table is never locked
-	for long and replication keeps up. Rows are found through the index on `creation`.
-	Deleted with `frappe.db.delete`, as these rows have no hooks.
-	"""
+	"""Delete rows older than the retention, a batch at a time, each batch committed. Runs hourly."""
 	cutoff = add_to_date(now_datetime(), hours=-retention_hours())
 	deleted = 0
 	while True:
