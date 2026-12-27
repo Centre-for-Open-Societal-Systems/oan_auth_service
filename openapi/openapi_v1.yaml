@@ -354,8 +354,8 @@ paths:
       tags:
       - Identity & Profile
       summary: Introspect current authenticated user
-      description: Introspect identity details, contact information, assigned roles, DocPerm permissions,
-        and app-specific profiles for the authenticated user.
+      description: Introspect identity details, contact information, assigned roles, DocPerm permissions
+        and capabilities, and app-specific profiles for the authenticated user.
       operationId: get_api_v1_auth_me
       responses:
         '200':
@@ -2298,7 +2298,8 @@ components:
           items:
             type: string
             example: A2C Lead:read
-          description: '`<DocType>:<right>` grants held through DocPerm on installed apps'
+          description: '`<DocType>:<right>` grants held through DocPerm on installed apps, and `capability:<app>.<name>`
+            facts'
         profiles:
           type: object
           properties: {}

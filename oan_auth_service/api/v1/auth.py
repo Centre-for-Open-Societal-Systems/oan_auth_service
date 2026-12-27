@@ -16,6 +16,7 @@ from frappe.utils.password import passlibctx
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from oan_auth_service.api import iam_tokens, tokens
+from oan_auth_service.api.capabilities import collect_capabilities
 from oan_auth_service.api.iam_users import is_delegated_user
 from oan_auth_service.api.router import prefixed
 from oan_auth_service.api.utils import (
@@ -1044,7 +1045,7 @@ def collect_profiles(user_doc, roles: list[str]) -> dict:
 	"/me",
 	methods=("GET",),
 	summary="Introspect current authenticated user",
-	description="Introspect identity details, contact information, assigned roles, DocPerm permissions, and app-specific profiles for the authenticated user.",
+	description="Introspect identity details, contact information, assigned roles, DocPerm permissions and capabilities, and app-specific profiles for the authenticated user.",
 )
 @handle_api_errors
 def get_me():
@@ -1072,7 +1073,7 @@ def get_me():
 		"birth_date": user_doc.birth_date.isoformat() if user_doc.birth_date else None,
 		"gender": user_doc.gender or None,
 		"roles": roles,
-		"permissions": collect_permissions(user_doc.name),
+		"permissions": collect_permissions(user_doc.name) + collect_capabilities(user_doc.name),
 		"login_option": option.key if option else settings.LOCAL_LOGIN_KEY,
 		"cookie_prefix": option.cookie_prefix if option else None,
 	}
