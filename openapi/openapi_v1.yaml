@@ -355,8 +355,7 @@ paths:
       - Identity & Profile
       summary: Introspect current authenticated user
       description: Introspect identity details, contact information, assigned roles, DocPerm permissions,
-        and app-specific profiles for the authenticated user. `user_type` is that of the login option
-        named by `portal`, or null.
+        and app-specific profiles for the authenticated user.
       operationId: get_api_v1_auth_me
       responses:
         '200':
@@ -383,12 +382,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StandardErrorResponse'
-      parameters:
-      - name: portal
-        in: query
-        schema:
-          type: string
-        description: Key of the login option the user picked
       security:
       - BearerAuth: []
   /api/v1/auth/keys:
@@ -2300,10 +2293,6 @@ components:
           items:
             type: string
           description: List of assigned roles
-        user_type:
-          type: string
-          nullable: true
-          description: User type of the login option named by `portal`, for picking a view
         permissions:
           type: array
           items:
