@@ -1,0 +1,235 @@
+name: Promote branch
+run-name: Promote ${{ inputs.direction }}
+on:
+  workflow_dispatch:
+    inputs:
+      direction:
+        description: Which branch to promote
+        required: true
+        type: choice
+        options: [develop to staging, staging to main]
+permissions:
+  contents: write
+  actions: write # to start the checks of the version commit
+  checks: read
+  statuses: write # to mark the checked commit for the branch rules
+concurrency:
+  group: promote-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  promote:
+    # ci/deploy/require-green-checks.sh ignores this name: a refused click must not block a deployment.
+    name: promote-branch (manual button)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DIRECTION: ${{ inputs.direction }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check and move the branch
+        shell: python
+        run: |
+          """Move staging to the newest develop commit, or main to the newest staging commit; never a commit of its own there.
+
+          After a move to staging the patch number in init.yaml goes up on develop, so that no two promotions have the same
+          number. A repository without init.yaml has no number to raise.
+          """
+          import base64, json, os, re, subprocess, sys, time
+
+          DIRECTIONS = {"develop to staging": ("develop", "staging"), "staging to main": ("staging", "main")}
+          GREEN = {"success", "neutral", "skipped"}
+          GH = json.loads(os.environ.get("GH_COMMAND", '["gh"]'))
+          REPOSITORY = os.environ["GITHUB_REPOSITORY"]
+          PREFIX = f"repos/{REPOSITORY}"
+          PAUSE = float(os.environ.get("RETRY_SECONDS", "3"))
+          NUMBER = r"(?:0|[1-9][0-9]*)"
+          VERSION = re.compile(rf"^version:[ \t]+({NUMBER}\.{NUMBER}\.{NUMBER})[ \t]*\r?$".encode(), re.M)
+          MARK = "promotion"  # the commit status a rule on staging and main can require from GitHub Actions
+          # The checks a push to develop starts. The build on New Dev waits for them.
+          PUSH_CHECKS = ("ci.yml",)
+          COMMIT = "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }"
+
+
+          class Refusal(Exception):
+              pass
+
+
+          class HalfDone(Exception):
+              pass
+
+
+          def gh(path, *args, payload=None):
+              command = [*GH, "api", path if path == "graphql" else f"{PREFIX}/{path}", *args, *(["--input", "-"] if payload else [])]
+              result = subprocess.run(command, input=json.dumps(payload) if payload else None, text=True,
+                                      encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              if result.returncode:
+                  raise RuntimeError(result.stderr.strip() or "GitHub API request failed")
+              return json.loads(result.stdout or "null")
+
+
+          def pages(path):
+              return gh(f"{path}{'&' if '?' in path else '?'}per_page=100", "--paginate", "--slurp")
+
+
+          def quoted(text):
+              """One line in quotes, so that a title or message can never be read as a workflow command."""
+              return json.dumps((str(text).splitlines() or [""])[0])
+
+
+          def not_green(sha):
+              """The latest result of every workflow, other check and commit status of `sha` that is not green."""
+              results = []
+              for page in pages(f"actions/runs?head_sha={sha}"):
+                  for run in page["workflow_runs"]:
+                      path = run["path"].split("@", 1)[0]
+                      if path != ".github/workflows/promote.yml":
+                          results.append((f"workflow {quoted(path)} ({run['event']})", run["id"], run["conclusion"] or run["status"]))
+              for page in pages(f"commits/{sha}/check-runs"):
+                  for run in page["check_runs"]:
+                      app = (run.get("app") or {}).get("slug") or "no app"
+                      if app != "github-actions":  # those are the jobs of the workflows above
+                          results.append((f"check {quoted(run['name'])} ({app})", run["id"], run["conclusion"] or run["status"]))
+              for page in pages(f"commits/{sha}/statuses"):
+                  results += [(f"status {quoted(status['context'])}", status["id"], status["state"])
+                              for status in page if status["context"] != MARK]
+              if not results:
+                  raise Refusal(f"Commit {sha[:7]} has no checks yet.")
+              latest = {name: result for name, _, result in sorted(results, key=lambda entry: entry[1])}
+              return [f"{name} is {result}" for name, result in latest.items() if result not in GREEN]
+
+
+          def head(branch):
+              return gh(f"git/ref/heads/{branch}")["object"]["sha"]
+
+
+          def read(sha):
+              """init.yaml at `sha`, or None, and everything else at the top of the tree."""
+              tree = {entry["path"]: (entry["mode"], entry["sha"]) for entry in gh(f"git/trees/{sha}")["tree"]}
+              _, blob = tree.pop("init.yaml", (None, None))
+              return (base64.b64decode(gh(f"git/blobs/{blob}")["content"]) if blob else None), tree
+
+
+          def version(source):
+              """The one version line, or None when there is not exactly one of the form N.N.N."""
+              found = VERSION.search(source)
+              return found if found and len(re.findall(rb"^version:", source, re.M)) == 1 else None
+
+
+          def develop_version(source):
+              if not (found := version(source)):
+                  raise Refusal("init.yaml on develop does not have exactly one line of the form 'version: 1.2.3'.")
+              return found
+
+
+          def start_checks(new, commit):
+              """A commit made with this token starts no workflow, so start the ones this repository has."""
+              done = f"develop now has version {new} ({commit[:7]})"
+              names, failed = PUSH_CHECKS, []
+              try:
+                  present = {entry["name"] for entry in gh(f"contents/.github/workflows?ref={commit}")}
+                  names = [name for name in PUSH_CHECKS if name in present]
+              except RuntimeError as error:
+                  failed = [f"the list of workflows: {quoted(error)}"]
+              for name in names if not failed else ():
+                  try:
+                      gh(f"actions/workflows/{name}/dispatches", "--method", "POST", payload={"ref": "develop"})
+                  except RuntimeError as error:
+                      failed.append(f"{name}: {quoted(error)}")
+              if failed:
+                  raise HalfDone(f"{done}, but not all its checks started ({'; '.join(failed)}). "
+                                 "Run them on develop by hand; the build on New Dev waits for them.")
+              return f"{done}; its checks have started."
+
+
+          def raise_version(used):
+              """Raise the patch number on develop, unless it no longer is `used`, and start the checks of that commit."""
+              new = None
+              for _ in range(5):
+                  sha = head("develop")
+                  source, _ = read(sha)
+                  if source is None:
+                      return "develop has no init.yaml any more."
+                  found = develop_version(source)
+                  if new and found[1] == new.encode():  # the commit was made, only the answer got lost
+                      return start_checks(new, sha)
+                  if found[1] != used:
+                      return f"The version on develop already is {found[1].decode()} and stays."
+                  major, minor, patch = found[1].decode().split(".")
+                  new = f"{major}.{minor}.{int(patch) + 1}"
+                  changed = source[:found.start(1)] + new.encode() + source[found.end(1):]
+                  try:
+                      answer = gh("graphql", payload={"query": COMMIT, "variables": {"input": {
+                          "branch": {"repositoryNameWithOwner": REPOSITORY, "branchName": "develop"},
+                          "expectedHeadOid": sha,  # GitHub refuses when develop has moved, so nothing is overwritten
+                          "message": {"headline": f"chore: raise the version to {new}"},
+                          "fileChanges": {"additions": [{"path": "init.yaml", "contents": base64.b64encode(changed).decode()}]}}}})
+                  except RuntimeError:
+                      if head("develop") == sha:
+                          raise
+                      time.sleep(PAUSE)
+                      continue
+                  commit = answer["data"]["createCommitOnBranch"]["commit"]["oid"]
+                  return start_checks(new, commit)
+              raise Refusal("develop kept moving.")
+
+
+          def main():
+              source, target = DIRECTIONS[os.environ["DIRECTION"]]
+              sha = head(source)  # read once: this commit is checked and moved
+              comparison = pages(f"compare/{sha}...{target}")
+              if comparison[0]["ahead_by"]:
+                  missing = [f"{commit['sha'][:7]} {quoted(commit['commit']['message'])}"
+                             for page in comparison for commit in page["commits"]]
+                  raise Refusal(f"{target} has {comparison[0]['ahead_by']} commit(s) that {source} lacks: {'; '.join(missing)}. "
+                                f"Merge {target} into {source} first.")
+              nothing = f"Nothing to promote: {target} already has everything from {source} ({sha[:7]})."
+              used = None
+              if source == "develop":
+                  text, rest = read(sha)
+                  if text is not None:
+                      found = develop_version(text)
+                      used = found[1]
+                      old, old_rest = read(comparison[0]["merge_base_commit"]["sha"])  # staging lacks nothing, so this is its head
+                      before = version(old) if old is not None else None
+                      if before and before[1] == used:  # an earlier click moved staging, but could not raise the version
+                          raised = raise_version(used)
+                          if not comparison[0]["behind_by"]:
+                              return f"{nothing} {raised}"
+                          raise Refusal(f"staging already has version {used.decode()}, with other content. {raised} "
+                                        "Promote again when the checks of develop are green.")
+                      if before and rest == old_rest and VERSION.sub(b"", text) == VERSION.sub(b"", old):
+                          return f"Nothing to promote: only the version is new on develop ({sha[:7]})."
+              if not comparison[0]["behind_by"]:
+                  return nothing
+              if bad := not_green(sha):
+                  raise Refusal(f"The checks of {source} ({sha[:7]}) are not green: {', '.join(bad)}.")
+              gh(f"statuses/{sha}", "--method", "POST",
+                 payload={"state": "success", "context": MARK, "description": f"All checks were green for {target}"})
+              gh(f"git/refs/heads/{target}", "--method", "PATCH", payload={"sha": sha, "force": False})
+              moved = f"{target} now is at {sha[:7]}, the commit of {source}: {comparison[0]['behind_by']} commit(s) promoted."
+              if not used:
+                  return moved
+              try:
+                  return f"{moved} {raise_version(used)}"
+              except HalfDone as half:
+                  raise HalfDone(f"{moved} {half}")
+              except (Refusal, RuntimeError) as error:
+                  raise HalfDone(f"{moved} But the version on develop was NOT raised: {quoted(error)}. "
+                                 "Run this button again: it then only raises the version.")
+
+
+          def finish(message, code):
+              print(message)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(message + "\n")
+              sys.exit(code)
+
+
+          try:
+              finish(main(), 0)
+          except HalfDone as half:
+              finish(str(half), 1)
+          except Refusal as refusal:
+              finish(f"Not promoted. {refusal}", 1)
+          except RuntimeError as error:
+              finish(f"Not promoted. GitHub said {quoted(error)}.", 1)
